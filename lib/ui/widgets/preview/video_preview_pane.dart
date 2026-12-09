@@ -1,0 +1,502 @@
+import 'package:fluentui_system_icons/fluentui_system_icons.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/l10n/app_localizations.dart';
+import '../../../core/theme/vexumi_theme.dart';
+import '../../../core/time/rational_time.dart';
+import '../../../domain/models/clip.dart';
+import '../../../native/engine_controller.dart';
+import '../../../state/app_services_provider.dart';
+import '../../../state/playback_provider.dart';
+import '../../../state/project_provider.dart';
+import '../../../state/settings_provider.dart';
+import '../common/audio_volume_control.dart';
+
+class VideoPreviewPane extends ConsumerStatefulWidget {
+  const VideoPreviewPane({super.key});
+
+  @override
+  ConsumerState<VideoPreviewPane> createState() => _VideoPreviewPaneState();
+}
+
+class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
+  TimelineClip? _dragInitialClip;
+  TimelineClip? _dragCurrentClip;
+
+  @override
+  Widget build(BuildContext context) {
+    final engine = ref.watch(engineControllerProvider);
+    final project = ref.watch(projectProvider).project;
+    final playbackState = ref.watch(playbackProvider);
+    final playbackNotifier = ref.read(playbackProvider.notifier);
+    final settings = ref.watch(settingsProvider);
+    final s = AppStrings(settings.language);
+    final selectedClip = project.clipById(playbackState.selectedClipId);
+    final c = VexumiColors.of(context);
+
+    return Container(
+      color: c.background,
+      child: Column(
+        children: [
+          Expanded(
+            child: Stack(
+              children: [
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: AspectRatio(
+                      aspectRatio: project.aspectRatio,
+                      child: LayoutBuilder(
+                        builder: (ctx, constraints) {
+                          return GestureDetector(
+                            onPanStart: (_) {
+                              if (selectedClip != null &&
+                                  selectedClip.kind != ClipKind.audio) {
+                                _dragInitialClip = selectedClip;
+                                _dragCurrentClip = selectedClip;
+                              }
+                            },
+                            onPanUpdate: (details) {
+                              final cur = _dragCurrentClip;
+                              if (cur == null ||
+                                  constraints.maxWidth <= 0 ||
+                                  constraints.maxHeight <= 0) {
+                                return;
+                              }
+                              final dxNorm = (details.delta.dx * 2.0) /
+                                  constraints.maxWidth;
+                              final dyNorm = (details.delta.dy * 2.0) /
+                                  constraints.maxHeight;
+                              final next = cur.copyWith(
+                                transform: cur.transform.copyWith(
+                                  posX: (cur.transform.posX + dxNorm)
+                                      .clamp(-1.5, 1.5),
+                                  posY: (cur.transform.posY + dyNorm)
+                                      .clamp(-1.5, 1.5),
+                                ),
+                              );
+                              _dragCurrentClip = next;
+                              ref
+                                  .read(projectProvider.notifier)
+                                  .previewClipTransient(next);
+                            },
+                            onPanEnd: (_) {
+                              if (_dragInitialClip != null &&
+                                  _dragCurrentClip != null) {
+                                ref
+                                    .read(projectProvider.notifier)
+                                    .commitClipUpdate(
+                                      _dragInitialClip!,
+                                      _dragCurrentClip!,
+                                      description: 'Reposition clip',
+                                    );
+                              }
+                              _dragInitialClip = null;
+                              _dragCurrentClip = null;
+                            },
+                            child: Container(
+                              decoration: BoxDecoration(
+                                color: Colors.black,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: c.border,
+                                  width: 1,
+                                ),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Color(0x4D000000),
+                                    blurRadius: 16,
+                                    offset: Offset(0, 6),
+                                  ),
+                                ],
+                              ),
+                              clipBehavior: Clip.antiAlias,
+                              child: engine.textureId >= 0
+                                  ? Texture(
+                                      textureId: engine.textureId,
+                                      filterQuality: FilterQuality.medium,
+                                    )
+                                  : _HeadlessPreviewFallback(
+                                      clipCount: project.clips.length,
+                                      selectedClip: selectedClip,
+                                    ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+                if (settings.showProfiler)
+                  Positioned(
+                    top: 12,
+                    left: 12,
+                    child: _ProfilerOverlay(snapshot: playbackState.profiler),
+                  ),
+              ],
+            ),
+          ),
+          _TransportBar(
+            projectDurationUs: project.totalDurationUs,
+            fps: project.fps,
+            isPlaying: playbackState.isPlaying,
+            isFullscreen: playbackState.isFullscreen,
+            playheadListenable: playbackNotifier.playheadUs,
+            quality: settings.previewQuality,
+            strings: s,
+            onJumpStart: () => playbackNotifier.seekUs(0),
+            onStepBack: () =>
+                playbackNotifier.stepFrame(-1, project.fps.frameDurationUs),
+            onTogglePlay: playbackNotifier.togglePlayPause,
+            onStepForward: () =>
+                playbackNotifier.stepFrame(1, project.fps.frameDurationUs),
+            onJumpEnd: () => playbackNotifier.seekUs(project.totalDurationUs),
+            onQualityChanged: (q) {
+              ref.read(settingsProvider.notifier).setPreviewQuality(q);
+              ref.read(projectProvider.notifier).syncPreviewSize();
+            },
+            onToggleFullscreen: playbackNotifier.toggleFullscreen,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HeadlessPreviewFallback extends StatelessWidget {
+  const _HeadlessPreviewFallback({
+    required this.clipCount,
+    required this.selectedClip,
+  });
+
+  final int clipCount;
+  final TimelineClip? selectedClip;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(FluentIcons.play_circle_24_regular,
+              size: 42, color: Colors.white54),
+          const SizedBox(height: 8),
+          Text(
+            selectedClip?.textData?.content ??
+                'Preview Surface ($clipCount clips)',
+            style: const TextStyle(color: Colors.white70, fontSize: 13),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ProfilerOverlay extends StatelessWidget {
+  const _ProfilerOverlay({required this.snapshot});
+
+  final EnginePlaybackSnapshot snapshot;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VexumiColors.of(context);
+    final fontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.82),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.border),
+      ),
+      child: DefaultTextStyle(
+        style: TextStyle(
+          fontFamily: fontFamily,
+          fontSize: 11,
+          color: c.primary,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('GPU Surface: ${snapshot.gpuAccelerated ? "D3D11" : "CPU"}'),
+            Text('HW Decode: ${snapshot.hwDecodeActive ? "D3D11VA" : "SW"}'),
+            Text('Preview: ${snapshot.previewWidth}x${snapshot.previewHeight}'),
+            Text(
+                'Frame time: ${(snapshot.lastCompositeUs / 1000.0).toStringAsFixed(2)} ms'),
+            Text(
+                'Seek latency: ${(snapshot.lastSeekLatencyUs / 1000.0).toStringAsFixed(2)} ms'
+                '${snapshot.isSeeking ? " (pending)" : ""}'),
+            Text(
+                'Seeks: ${snapshot.seekCompleted}/${snapshot.seekRequests}'
+                ' • stale: ${snapshot.staleFramesDropped}'),
+            Text('Rendered frames: ${snapshot.framesRendered}'
+                ' • dropped: ${snapshot.droppedFrames}'),
+            Text('Texture recreations: ${snapshot.textureRecreations}'),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TransportBar extends StatelessWidget {
+  const _TransportBar({
+    required this.projectDurationUs,
+    required this.fps,
+    required this.isPlaying,
+    required this.isFullscreen,
+    required this.playheadListenable,
+    required this.quality,
+    required this.strings,
+    required this.onJumpStart,
+    required this.onStepBack,
+    required this.onTogglePlay,
+    required this.onStepForward,
+    required this.onJumpEnd,
+    required this.onQualityChanged,
+    required this.onToggleFullscreen,
+  });
+
+  final int projectDurationUs;
+  final FrameRate fps;
+  final bool isPlaying;
+  final bool isFullscreen;
+  final ValueNotifier<int> playheadListenable;
+  final PreviewQuality quality;
+  final AppStrings strings;
+  final VoidCallback onJumpStart;
+  final VoidCallback onStepBack;
+  final VoidCallback onTogglePlay;
+  final VoidCallback onStepForward;
+  final VoidCallback onJumpEnd;
+  final ValueChanged<PreviewQuality> onQualityChanged;
+  final VoidCallback onToggleFullscreen;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VexumiColors.of(context);
+    final fontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
+    return Material(
+      color: c.surface,
+      child: Container(
+        height: 44,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(color: c.borderSubtle),
+            bottom: BorderSide(color: c.border),
+          ),
+        ),
+        child: LayoutBuilder(
+          builder: (ctx, constraints) {
+            // The full transport row (timecode + 5 buttons + quality +
+            // fullscreen) needs a bit more room; below this width it would
+            // overflow. The compact variant scrolls horizontally instead.
+            final compact = constraints.maxWidth < 860;
+            final timecodeWidget = ValueListenableBuilder<int>(
+              valueListenable: playheadListenable,
+              builder: (_, posUs, _) {
+                return Text(
+                  '${formatTimecode(posUs, fps)} / ${formatTimecode(projectDurationUs, fps)}',
+                  style: TextStyle(
+                    fontFamily: fontFamily,
+                    fontSize: compact ? 11 : 12,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                );
+              },
+            );
+
+            final btnConstraints = compact
+                ? const BoxConstraints.tightFor(width: 30, height: 30)
+                : null;
+            final btnPadding = compact ? EdgeInsets.zero : null;
+
+            final transportControls = <Widget>[
+              IconButton(
+                tooltip: 'Start',
+                constraints: btnConstraints,
+                padding: btnPadding,
+                icon: Icon(FluentIcons.previous_20_regular,
+                    size: compact ? 17 : 18),
+                onPressed: onJumpStart,
+              ),
+              IconButton(
+                tooltip: '-1 Frame (←)',
+                constraints: btnConstraints,
+                padding: btnPadding,
+                icon: Icon(FluentIcons.chevron_left_20_regular,
+                    size: compact ? 18 : 20),
+                onPressed: onStepBack,
+              ),
+              Container(
+                decoration: BoxDecoration(
+                  color: c.primary,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: IconButton(
+                  constraints: BoxConstraints.tightFor(
+                    width: compact ? 30 : 34,
+                    height: compact ? 30 : 34,
+                  ),
+                  padding: EdgeInsets.zero,
+                  style: IconButton.styleFrom(
+                    foregroundColor: c.onPrimary,
+                    hoverColor: c.onPrimary.withValues(alpha: 0.16),
+                    highlightColor: c.onPrimary.withValues(alpha: 0.26),
+                    overlayColor: c.onPrimary.withValues(alpha: 0.16),
+                  ),
+                  tooltip: 'Play / Pause (Space)',
+                  icon: Icon(
+                    isPlaying
+                        ? FluentIcons.pause_20_filled
+                        : FluentIcons.play_20_filled,
+                    size: compact ? 17 : 19,
+                    color: c.onPrimary,
+                  ),
+                  onPressed: onTogglePlay,
+                ),
+              ),
+              IconButton(
+                tooltip: '+1 Frame (→)',
+                constraints: btnConstraints,
+                padding: btnPadding,
+                icon: Icon(FluentIcons.chevron_right_20_regular,
+                    size: compact ? 18 : 20),
+                onPressed: onStepForward,
+              ),
+              IconButton(
+                tooltip: 'End',
+                constraints: btnConstraints,
+                padding: btnPadding,
+                icon:
+                    Icon(FluentIcons.next_20_regular, size: compact ? 17 : 18),
+                onPressed: onJumpEnd,
+              ),
+              _MonitorVolumeButton(compact: compact, strings: strings),
+            ];
+
+            final qualityDropdown = DropdownButtonHideUnderline(
+              child: DropdownButton<PreviewQuality>(
+                value: quality,
+                isDense: compact,
+                dropdownColor: c.surfaceElevated,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontSize: 12,
+                      color: c.textSecondary,
+                    ),
+                selectedItemBuilder: compact
+                    ? (_) => PreviewQuality.values
+                        .map((q) => Center(child: Text(q.label)))
+                        .toList()
+                    : null,
+                items: PreviewQuality.values
+                    .map((q) => DropdownMenuItem(
+                          value: q,
+                          child: Text('${strings.previewQuality}: ${q.label}'),
+                        ))
+                    .toList(),
+                onChanged: (q) {
+                  if (q != null) onQualityChanged(q);
+                },
+              ),
+            );
+
+            final fullscreenButton = IconButton(
+              tooltip: strings.fullscreen,
+              constraints: btnConstraints,
+              padding: btnPadding,
+              icon: Icon(
+                isFullscreen
+                    ? FluentIcons.full_screen_minimize_20_regular
+                    : FluentIcons.full_screen_maximize_20_regular,
+                size: compact ? 18 : 19,
+              ),
+              onPressed: onToggleFullscreen,
+            );
+
+            if (!compact) {
+              return Row(
+                children: [
+                  timecodeWidget,
+                  const Spacer(),
+                  ...transportControls,
+                  const Spacer(),
+                  qualityDropdown,
+                  fullscreenButton,
+                ],
+              );
+            }
+
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    timecodeWidget,
+                    const SizedBox(width: 8),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: transportControls,
+                    ),
+                    const SizedBox(width: 6),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [qualityDropdown, fullscreenButton],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _MonitorVolumeButton extends ConsumerWidget {
+  const _MonitorVolumeButton({required this.compact, required this.strings});
+
+  final bool compact;
+  final AppStrings strings;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final audio = ref.watch(settingsProvider.select(
+      (value) => (value.monitorVolume, value.monitorMuted),
+    ));
+    final notifier = ref.read(settingsProvider.notifier);
+    return MenuAnchor(
+      menuChildren: [
+        SizedBox(
+          width: 270,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            child: AudioVolumeControl(
+              strings: strings,
+              label: strings.monitorVolume,
+              volume: audio.$1,
+              muted: audio.$2,
+              onPreview: notifier.previewMonitorVolume,
+              onCommit: notifier.setMonitorVolume,
+              onMute: notifier.setMonitorMuted,
+            ),
+          ),
+        ),
+      ],
+      builder: (context, controller, child) => IconButton(
+        tooltip: strings.monitorVolume,
+        padding: compact ? EdgeInsets.zero : null,
+        constraints: compact
+            ? const BoxConstraints.tightFor(width: 30, height: 30) : null,
+        icon: Icon(audio.$2 || audio.$1 == 0 ? Icons.volume_off : Icons.volume_up,
+            size: compact ? 17 : 20),
+        onPressed: () => controller.isOpen ? controller.close() : controller.open(),
+      ),
+    );
+  }
+}

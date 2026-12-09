@@ -1,0 +1,41 @@
+@AGENTS.md
+
+# Vexumi Studio — заметки для Claude
+
+Windows-видеоредактор. Flutter/Dart + Riverpod, SQLite (`sqlite3`), C++ движок (FFmpeg, Direct3D 11) через FFI.
+
+## Где что
+- Состояние и история этапов: `PROGRESS.md` (читать частями, сначала последние разделы).
+- План текущего этапа 9.5 (очередь и планировщик публикаций): `docs/PLAN_9_5.md`.
+- Публикации: `lib/integrations/publish_*.dart`, клиенты `*_publish_client.dart`, точка исполнения `executePublishOperation()` в `publish_operations.dart`.
+- SQLite: `lib/data/sqlite_cache_service.dart`. Lifecycle/выход: `lib/main.dart`, `windows/runner/flutter_window.cpp`.
+- ROADMAP.md отсутствует; дорожная карта — в `docs/PLAN_9_5.md` и `PROGRESS.md`.
+
+## Постоянные правила
+- Не переписывать архитектуру; не создавать второй механизм публикации — только существующие адаптеры.
+- Не менять форматы сериализации (`schemaVersion: 1`) и публичные интерфейсы без необходимости.
+- Перед значительными изменениями — резервная копия затронутых файлов вне проекта в `C:\Users\auren\Documents\Vexumi-Backups\vexumi-before-stage-<N>-<timestamp>` с манифестом SHA-256. Git в проекте нет — не инициализировать без разрешения.
+- Не удалять пользовательские проекты, видео, черновики, шаблоны, SQLite.
+- Не вызывать `ensureSemantics()` раньше подключения Windows Accessibility Bridge; не отключать доступность.
+- Без Windows Service, скрытых процессов, wake timers без отдельного согласования.
+- Реальные внешние публикации — только с явного разрешения пользователя.
+- Заглушки только в изолированных тестах; тесты не ослаблять.
+
+## Проверки
+Системный Flutter 3.50.1 несовместим с проектом. Проверки — только на `C:\Users\auren\Documents\Dev\flutter-3.47.9\bin\flutter` (локальный клон тега 3.47.9, Engine 89c39edfdf).
+```
+flutter analyze
+flutter test
+flutter build windows --release
+```
+- C++: `build/windows/x64/vexumi_engine_build/Release/vexumi_engine_tests.exe` (цель из `native/vexumi_engine/CMakeLists.txt`, подключена через `windows/CMakeLists.txt`; сверять SHA-256 нативной DLL с Release).
+- Release: `build/windows/x64/runner/Release/vexumi.exe`.
+- GUI/MSAA — в изолированном QA-профиле с синтетическими аккаунтами и loopback-endpoints.
+
+## Экономия токенов
+- Сначала Grep/Glob по именам, потом читать только нужные фрагменты. Не читать `build/`, `.dart_tool/`, `native/third_party/`, сгенерированные файлы.
+- Вывод тестов/сборки фильтровать до ошибок и итоговой сводки.
+- Не повторять завершённые исследования; опираться на `docs/PLAN_9_5.md` и `PROGRESS.md`.
+- Субагентов — только при явной необходимости. Документация платформ — только официальная.
+- Перед подэтапом указывать рекомендуемую модель (Sonnet 5.5 / Opus 5.5) и effort.
+- При прерывании: обновить `PROGRESS.md` (изменённые файлы, тесты, незавершённое, следующее действие).

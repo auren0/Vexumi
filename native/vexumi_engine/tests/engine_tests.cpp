@@ -1,0 +1,1368 @@
+#include "vexumi_engine.h"
+
+#include "core/audio_mixer.hpp"
+#include "core/timeline_model.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#include <d3d11.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#endif
+
+#include <nlohmann/json.hpp>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+
+namespace {
+
+#define CHECK(cond, msg)                                                     \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::cerr << "TEST FAILED: " << (msg) << " (" << #cond << ")\n";      \
+      return 1;                                                              \
+    }                                                                        \
+  } while (0)
+
+float decoded_audio_peak(const std::string& path) {
+  std::array<float, 96> peaks{};
+  if (!vex_extract_waveform_peaks(path.c_str(), static_cast<int>(peaks.size()),
+                                  peaks.data())) {
+    return -1.0f;
+  }
+  return *std::max_element(peaks.begin(), peaks.end());
+}
+
+bool has_synced_streams(const std::string& path) {
+  AVFormatContext* format = nullptr;
+  if (avformat_open_input(&format, path.c_str(), nullptr, nullptr) < 0) {
+    return false;
+  }
+  bool ok = false;
+  if (avformat_find_stream_info(format, nullptr) >= 0) {
+    const int audio = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1,
+                                          nullptr, 0);
+    const int video = av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1,
+                                          nullptr, 0);
+    if (audio >= 0 && video >= 0) {
+      const AVStream* a = format->streams[audio];
+      const AVStream* v = format->streams[video];
+      const double start_delta = a->start_time * av_q2d(a->time_base) -
+                                 v->start_time * av_q2d(v->time_base);
+      const double duration_delta = a->duration * av_q2d(a->time_base) -
+                                    v->duration * av_q2d(v->time_base);
+      ok = a->start_time != AV_NOPTS_VALUE && v->start_time != AV_NOPTS_VALUE &&
+           std::abs(start_delta) < 0.04 && std::abs(duration_delta) < 0.05;
+    }
+  }
+  avformat_close_input(&format);
+  return ok;
+}
+
+bool generate_test_mp4(const std::string& path, bool color_regions = false,
+                       int rotation_deg = 0) {
+  AVFormatContext* fmt = nullptr;
+  if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", path.c_str()) < 0) {
+    return false;
+  }
+
+  const char* enc_names[] = {"h264_mf", "libopenh264", "mpeg4"};
+  const AVCodec* vcodec = nullptr;
+  AVCodecContext* vctx = nullptr;
+  for (const char* n : enc_names) {
+    vcodec = avcodec_find_encoder_by_name(n);
+    if (!vcodec) continue;
+    vctx = avcodec_alloc_context3(vcodec);
+    vctx->width = 640;
+    vctx->height = 360;
+    vctx->time_base = AVRational{1, 30};
+    vctx->framerate = AVRational{30, 1};
+    vctx->pix_fmt = AV_PIX_FMT_YUV420P;
+#if LIBAVCODEC_VERSION_MAJOR >= 61
+    const enum AVPixelFormat* fmts = nullptr;
+    int cnt = 0;
+    if (avcodec_get_supported_config(nullptr, vcodec, AV_CODEC_CONFIG_PIX_FORMAT,
+                                     0, reinterpret_cast<const void**>(&fmts),
+                                     &cnt) >= 0 &&
+        fmts && cnt > 0) {
+      vctx->pix_fmt = fmts[0];
+      for (int i = 0; i < cnt; ++i) {
+        if (fmts[i] == AV_PIX_FMT_YUV420P) {
+          vctx->pix_fmt = AV_PIX_FMT_YUV420P;
+          break;
+        }
+      }
+    }
+#endif
+    vctx->bit_rate = 1000000;
+    vctx->gop_size = 15;
+    if (fmt->oformat->flags & AVFMT_GLOBALHEADER) {
+      vctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    if (avcodec_open2(vctx, vcodec, nullptr) >= 0) break;
+    avcodec_free_context(&vctx);
+  }
+  if (!vctx) {
+    avformat_free_context(fmt);
+    return false;
+  }
+
+  AVStream* vs = avformat_new_stream(fmt, nullptr);
+  avcodec_parameters_from_context(vs->codecpar, vctx);
+  vs->time_base = vctx->time_base;
+  if (rotation_deg != 0) {
+    auto* matrix = av_packet_side_data_new(
+        &vs->codecpar->coded_side_data, &vs->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_DISPLAYMATRIX, 9 * sizeof(int32_t), 0);
+    if (!matrix) return false;
+    av_display_rotation_set(reinterpret_cast<int32_t*>(matrix->data), rotation_deg);
+  }
+
+  const AVCodec* acodec = avcodec_find_encoder_by_name("aac");
+  AVCodecContext* actx = avcodec_alloc_context3(acodec);
+  actx->sample_rate = 48000;
+  av_channel_layout_default(&actx->ch_layout, 2);
+  actx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+  actx->bit_rate = 128000;
+  actx->time_base = AVRational{1, 48000};
+  if (fmt->oformat->flags & AVFMT_GLOBALHEADER) {
+    actx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+  }
+  if (avcodec_open2(actx, acodec, nullptr) < 0) {
+    avcodec_free_context(&actx);
+    avcodec_free_context(&vctx);
+    avformat_free_context(fmt);
+    return false;
+  }
+  AVStream* as = avformat_new_stream(fmt, nullptr);
+  avcodec_parameters_from_context(as->codecpar, actx);
+  as->time_base = actx->time_base;
+
+  if (avio_open(&fmt->pb, path.c_str(), AVIO_FLAG_WRITE) < 0) {
+    return false;
+  }
+  if (avformat_write_header(fmt, nullptr) < 0) return false;
+
+  SwsContext* sws = sws_getContext(640, 360, AV_PIX_FMT_BGRA, 640, 360,
+                                   vctx->pix_fmt, SWS_BILINEAR, nullptr,
+                                   nullptr, nullptr);
+  AVFrame* vf = av_frame_alloc();
+  vf->format = vctx->pix_fmt;
+  vf->width = 640;
+  vf->height = 360;
+  av_frame_get_buffer(vf, 32);
+
+  AVFrame* af = av_frame_alloc();
+  af->format = actx->sample_fmt;
+  av_channel_layout_default(&af->ch_layout, 2);
+  af->sample_rate = 48000;
+  af->nb_samples = actx->frame_size > 0 ? actx->frame_size : 1024;
+  av_frame_get_buffer(af, 0);
+
+  AVPacket* pkt = av_packet_alloc();
+  std::vector<uint8_t> bgra(640 * 360 * 4);
+  int64_t next_a = 0;
+
+  const int frame_count = color_regions ? 18 : 60;
+  for (int i = 0; i < frame_count; ++i) {
+    for (int y = 0; y < 360; ++y) {
+      for (int x = 0; x < 640; ++x) {
+        size_t idx = (static_cast<size_t>(y) * 640 + x) * 4;
+        if (color_regions) {
+          bgra[idx + 0] = y >= 180 && x < 320 ? 240 : 12;
+          bgra[idx + 1] = x >= 320 ? 240 : 12;
+          bgra[idx + 2] = (x < 320) == (y < 180) ? 240 : 12;
+        } else {
+          const bool box = x >= i * 8 && x < i * 8 + 80 && y >= 100 && y < 220;
+          bgra[idx + 0] = box ? 40 : 180;   // B
+          bgra[idx + 1] = box ? 220 : 60;   // G
+          bgra[idx + 2] = box ? 240 : 30;   // R
+        }
+        bgra[idx + 3] = 255;
+      }
+    }
+    av_frame_make_writable(vf);
+    const uint8_t* s[4] = {bgra.data(), nullptr, nullptr, nullptr};
+    int ss[4] = {640 * 4, 0, 0, 0};
+    sws_scale(sws, s, ss, 0, 360, vf->data, vf->linesize);
+    vf->pts = i;
+    avcodec_send_frame(vctx, vf);
+    while (avcodec_receive_packet(vctx, pkt) == 0) {
+      av_packet_rescale_ts(pkt, vctx->time_base, vs->time_base);
+      pkt->stream_index = vs->index;
+      av_interleaved_write_frame(fmt, pkt);
+      av_packet_unref(pkt);
+    }
+
+    int64_t target_a = ((i + 1) * 48000LL) / 30;
+    while (next_a < target_a) {
+      av_frame_make_writable(af);
+      float* ch0 = reinterpret_cast<float*>(af->data[0]);
+      float* ch1 = reinterpret_cast<float*>(af->data[1]);
+      for (int k = 0; k < af->nb_samples; ++k) {
+        double t = static_cast<double>(next_a + k) / 48000.0;
+        float val = static_cast<float>(0.35 * std::sin(2.0 * 3.14159265 * 440.0 * t));
+        ch0[k] = val;
+        ch1[k] = val;
+      }
+      af->pts = next_a;
+      avcodec_send_frame(actx, af);
+      while (avcodec_receive_packet(actx, pkt) == 0) {
+        av_packet_rescale_ts(pkt, actx->time_base, as->time_base);
+        pkt->stream_index = as->index;
+        av_interleaved_write_frame(fmt, pkt);
+        av_packet_unref(pkt);
+      }
+      next_a += af->nb_samples;
+    }
+  }
+
+  avcodec_send_frame(vctx, nullptr);
+  while (avcodec_receive_packet(vctx, pkt) == 0) {
+    av_packet_rescale_ts(pkt, vctx->time_base, vs->time_base);
+    pkt->stream_index = vs->index;
+    av_interleaved_write_frame(fmt, pkt);
+    av_packet_unref(pkt);
+  }
+  avcodec_send_frame(actx, nullptr);
+  while (avcodec_receive_packet(actx, pkt) == 0) {
+    av_packet_rescale_ts(pkt, actx->time_base, as->time_base);
+    pkt->stream_index = as->index;
+    av_interleaved_write_frame(fmt, pkt);
+    av_packet_unref(pkt);
+  }
+
+  av_write_trailer(fmt);
+  av_packet_free(&pkt);
+  av_frame_free(&af);
+  av_frame_free(&vf);
+  sws_freeContext(sws);
+  avcodec_free_context(&actx);
+  avcodec_free_context(&vctx);
+  avio_closep(&fmt->pb);
+  avformat_free_context(fmt);
+  return true;
+}
+
+int count_non_black_pixels(const uint8_t* bgra, size_t byte_len) {
+  if (!bgra) return 0;
+  int non_black = 0;
+  for (size_t i = 0; i + 3 < byte_len; i += 4) {
+    if (bgra[i] > 10 || bgra[i + 1] > 10 || bgra[i + 2] > 10) {
+      non_black++;
+    }
+  }
+  return non_black;
+}
+
+double compute_orange_box_x_centroid(const uint8_t* bgra,
+                                     int32_t width,
+                                     int32_t height) {
+  if (!bgra || width <= 0 || height <= 0) return -1.0;
+  double sum_x = 0.0;
+  int count = 0;
+  for (int32_t y = 80; y < std::min(height, 240); ++y) {
+    for (int32_t x = 0; x < width; ++x) {
+      const size_t idx = (static_cast<size_t>(y) * width + x) * 4;
+      const uint8_t b = bgra[idx + 0];
+      const uint8_t g = bgra[idx + 1];
+      const uint8_t r = bgra[idx + 2];
+      // Orange box in synthetic video has R~240, G~220, B~40 vs background B~180, G~60, R~30
+      if (r > 160 && g > 140 && b < 110) {
+        sum_x += x;
+        count++;
+      }
+    }
+  }
+  return count > 50 ? (sum_x / count) : -1.0;
+}
+
+#if defined(_WIN32)
+bool readback_shared_d3d11_texture_non_black(HANDLE shared_handle,
+                                             int32_t expected_w,
+                                             int32_t expected_h,
+                                             int* out_non_black,
+                                             std::vector<uint8_t>* pixels = nullptr) {
+  if (!shared_handle || !out_non_black) return false;
+  *out_non_black = 0;
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> dev;
+  ComPtr<ID3D11DeviceContext> ctx;
+  D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+  D3D_FEATURE_LEVEL out_lvl{};
+  if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2,
+                               D3D11_SDK_VERSION, &dev, &out_lvl, &ctx))) {
+    return false;
+  }
+  ComPtr<ID3D11Texture2D> shared_tex;
+  if (FAILED(dev->OpenSharedResource(shared_handle,
+                                     __uuidof(ID3D11Texture2D),
+                                     reinterpret_cast<void**>(shared_tex.GetAddressOf())))) {
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  shared_tex->GetDesc(&desc);
+  if (static_cast<int32_t>(desc.Width) != expected_w ||
+      static_cast<int32_t>(desc.Height) != expected_h) {
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC st_desc = desc;
+  st_desc.Usage = D3D11_USAGE_STAGING;
+  st_desc.BindFlags = 0;
+  st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  st_desc.MiscFlags = 0;
+  ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(dev->CreateTexture2D(&st_desc, nullptr, &staging))) {
+    return false;
+  }
+  ctx->CopyResource(staging.Get(), shared_tex.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+    return false;
+  }
+  int non_black = 0;
+  const size_t row_bytes = static_cast<size_t>(expected_w) * 4;
+  if (pixels) pixels->resize(row_bytes * expected_h);
+  for (int32_t y = 0; y < expected_h; ++y) {
+    const uint8_t* row =
+        static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+    non_black += count_non_black_pixels(row, row_bytes);
+    if (pixels) std::memcpy(pixels->data() + row_bytes * y, row, row_bytes);
+  }
+  ctx->Unmap(staging.Get(), 0);
+  *out_non_black = non_black;
+  return true;
+}
+#endif
+
+nlohmann::json vertical_timeline(const std::string& source) {
+  using json = nlohmann::json;
+  json main = {
+      {"id", "main"}, {"trackId", "game"}, {"kind", "video"}, {"sourcePath", source},
+      {"sourceInUs", 100000}, {"durationUs", 400000},
+      {"crop", {{"right", 0.5}, {"bottom", 0.5}}},
+      {"placement", {{"y", 0.22}, {"height", 0.52}, {"fill", true}}},
+  };
+  json camera = main;
+  camera["id"] = "camera";
+  camera["trackId"] = "webcam";
+  camera["videoOnly"] = true;
+  camera["crop"] = {{"left", 0.5}, {"bottom", 0.5}};
+  camera["placement"] = {
+      {"x", 0.55}, {"y", 0.04}, {"width", 0.40}, {"height", 0.15}, {"fill", true},
+  };
+  json background = main;
+  background["id"] = "blur";
+  background["trackId"] = "back";
+  background["videoOnly"] = true;
+  background["crop"] = json::object();
+  background["placement"] = {{"fill", true}};
+  background["effects"] = {{"blurRadius", 30.0}};
+  return {
+      {"width", 180}, {"height", 320}, {"fpsNum", 30}, {"fpsDen", 1},
+      {"backgroundArgb", uint32_t{0xFF223344}}, {"masterGain", 0.5},
+      {"tracks",
+       {{{"id", "back"}, {"order", -1}}, {{"id", "game"}, {"order", 0}},
+        {{"id", "webcam"}, {"order", 1}}}},
+      {"clips", json::array({background, main, camera})},
+  };
+}
+
+const uint8_t* pixel_at(const std::vector<uint8_t>& pixels, int width,
+                        int height, double x, double y) {
+  return pixels.data() + (static_cast<int>(y * height) * width +
+                          static_cast<int>(x * width)) * 4;
+}
+
+bool has_vertical_regions(const std::vector<uint8_t>& pixels, int width, int height) {
+  const auto* main = pixel_at(pixels, width, height, 0.5, 0.48);
+  const auto* webcam = pixel_at(pixels, width, height, 0.75, 0.11);
+  return main[2] > 200 && main[1] < 50 && main[0] < 50 &&
+         webcam[1] > 200 && webcam[2] < 50 && webcam[0] < 50;
+}
+
+int check_vertical_exports(VexEngine* engine, nlohmann::json timeline,
+                           const std::filesystem::path& directory,
+                           const std::string& source) {
+  constexpr std::array sizes{std::pair{1080, 1920}, std::pair{1080, 1080},
+                             std::pair{1080, 1350}, std::pair{1920, 1080}};
+  const float reference = decoded_audio_peak(source);
+  CHECK(reference > 0.1f, "vertical source contains measurable audio");
+  vex_engine_set_audio_gain(engine, 0.0f, true);
+  for (const auto& [width, height] : sizes) {
+    const auto path = (directory / ("vertical-" + std::to_string(width) + "x" +
+                                   std::to_string(height) + ".mp4")).string();
+    timeline["width"] = width;
+    timeline["height"] = height;
+    const nlohmann::json spec = {
+        {"outputPath", path}, {"width", width}, {"height", height},
+        {"fpsNum", 30}, {"fpsDen", 1}, {"videoBitrateKbps", 8000},
+        {"audioBitrateKbps", 192}, {"timeline", timeline},
+    };
+    VexExportJob* job = vex_export_start(engine, spec.dump().c_str());
+    CHECK(job, "start vertical MP4 export");
+    VexExportStatus status{};
+    for (int attempt = 0; attempt < 600; ++attempt) {
+      vex_export_poll(job, &status);
+      if (status.state >= 2) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    vex_export_destroy(job);
+    CHECK(status.state == 2, "vertical MP4 export completes");
+    VexMediaInfo info{};
+    CHECK(vex_probe_media(path.c_str(), &info) && info.width == width &&
+          info.height == height && info.fps_num == 30 * info.fps_den &&
+          info.duration_us >= 380000 && info.duration_us <= 450000,
+          "vertical export preserves dimensions, FPS and selected duration");
+    CHECK(has_synced_streams(path), "vertical export A/V stream timestamps agree");
+    const float ratio = decoded_audio_peak(path) / reference;
+    CHECK(std::abs(ratio - 0.5f) < 0.10f,
+          "vertical layers do not duplicate audio and honor project master");
+
+    auto decode = timeline;
+    decode["clips"] = nlohmann::json::array({
+        {{"id", "result"}, {"trackId", "game"}, {"sourcePath", path},
+         {"durationUs", 400000}},
+    });
+    CHECK(vex_engine_sync_timeline_json(engine, decode.dump().c_str()),
+          "open the real exported MP4 for pixel validation");
+    std::vector<uint8_t> decoded(static_cast<size_t>(width) * height * 4);
+    CHECK(vex_engine_render_frame_bgra(engine, 150000, width, height, decoded.data()) &&
+          has_vertical_regions(decoded, width, height),
+          "decoded MP4 contains the expected main and camera pixels");
+    std::cout << "Vertical MP4 " << width << "x" << height
+              << " 30 fps, audio ratio " << ratio << ": " << path << "\n";
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "vexumi_tests";
+  fs::create_directories(tmp_dir);
+  const std::string src_mp4 = (tmp_dir / "input_fixture.mp4").string();
+  const std::string proxy_mp4 = (tmp_dir / "proxy_fixture.mp4").string();
+  const std::string thumb_png = (tmp_dir / "thumb.png").string();
+  const std::string out_mp4 = (tmp_dir / "exported.mp4").string();
+  std::remove(src_mp4.c_str());
+  std::remove(proxy_mp4.c_str());
+  std::remove(thumb_png.c_str());
+  std::remove(out_mp4.c_str());
+
+  char enc_buf[256] = {};
+  vex_get_available_h264_encoders(enc_buf, sizeof(enc_buf));
+  std::cout << "Available H264 encoders: " << enc_buf << "\n";
+
+  CHECK(generate_test_mp4(src_mp4), "generate synthetic test MP4");
+  const auto regions_path = (tmp_dir / "vertical-regions.mp4").string();
+  const auto rotated_path = (tmp_dir / "vertical-regions-rotated.mp4").string();
+  CHECK(generate_test_mp4(regions_path, true), "generate four-color vertical source");
+  CHECK(generate_test_mp4(rotated_path, true, 90), "generate rotated source");
+  const auto vertical = vertical_timeline(regions_path);
+
+  VexMediaInfo info{};
+  CHECK(vex_probe_media(src_mp4.c_str(), &info), "probe generated MP4");
+  CHECK(info.valid == 1, "media info valid");
+  CHECK(info.media_type == VEX_MEDIA_VIDEO, "media type video");
+  CHECK(info.width == 640 && info.height == 360, "dimensions 640x360");
+  CHECK(info.has_audio == 1, "has audio");
+  CHECK(info.duration_us >= 1800000 && info.duration_us <= 2300000, "duration ~2s");
+
+  VexPublishMediaV1 publish{};
+  CHECK(vex_probe_publish_media_v1(src_mp4.c_str(), &publish),
+        "versioned publication probe reads the real MP4");
+  CHECK(std::strcmp(publish.container, "mp4") == 0 && publish.has_video &&
+            publish.has_audio && publish.width == 640 && publish.height == 360,
+        "publication probe measures the coded dimensions and both streams");
+  CHECK(publish.fps_den > 0 && av_q2d({publish.fps_num, publish.fps_den}) > 29 &&
+            av_q2d({publish.fps_num, publish.fps_den}) < 31 &&
+            publish.video_duration_us > 0 && publish.audio_duration_us > 0 &&
+            publish.container_duration_us >= publish.video_duration_us &&
+            publish.video_codec[0] && std::strcmp(publish.audio_codec, "aac") == 0 &&
+            publish.audio_sample_rate > 0 && publish.audio_channels > 0,
+        "publication probe measures codec, FPS, durations and audio parameters");
+  CHECK(vex_probe_publish_media_v1(rotated_path.c_str(), &publish) &&
+            publish.has_rotation && std::abs(std::abs(publish.rotation_deg) - 90) < 0.01 &&
+            publish.width == 640 && publish.height == 360,
+        "publication probe reports rotation separately from coded dimensions");
+  CHECK(!vex_probe_publish_media_v1("", &publish) && !publish.has_video && publish.error[0],
+        "publication probe rejects empty paths without stale measurements");
+
+  CHECK(vex_extract_thumbnail_png(src_mp4.c_str(), 500000, 160, 90,
+                                  thumb_png.c_str()),
+        "extract thumbnail PNG");
+  CHECK(fs::exists(thumb_png) && fs::file_size(thumb_png) > 100,
+        "thumbnail file non-empty");
+
+  std::vector<float> peaks(64, 0.0f);
+  CHECK(vex_extract_waveform_peaks(src_mp4.c_str(), 64, peaks.data()),
+        "extract waveform peaks");
+  float max_peak = 0.0f;
+  for (float p : peaks) max_peak = std::max(max_peak, p);
+  CHECK(max_peak > 0.1f, "waveform detected audio energy");
+
+  std::vector<float> scene_scores(24, 0.0f);
+  const int32_t scene_count = vex_analyze_scene_changes(
+      src_mp4.c_str(), 24, scene_scores.data(), 24);
+  CHECK(scene_count > 0, "frame-based scene analysis produced scores");
+  float max_scene = 0.0f;
+  for (int i = 0; i < scene_count; ++i) {
+    CHECK(scene_scores[i] >= 0.0f && scene_scores[i] <= 1.0f,
+          "scene score normalized");
+    max_scene = std::max(max_scene, scene_scores[i]);
+  }
+  CHECK(max_scene > 0.02f, "moving fixture produces visual change");
+
+  CHECK(vex_generate_proxy_mp4(src_mp4.c_str(), proxy_mp4.c_str(), 180),
+        "generate proxy MP4 downscaled to 180p");
+  VexMediaInfo proxy_info{};
+  CHECK(vex_probe_media(proxy_mp4.c_str(), &proxy_info), "probe proxy MP4");
+  CHECK(proxy_info.valid == 1 && proxy_info.height == 180 && proxy_info.width == 320,
+        "proxy MP4 scaled to 320x180");
+
+  VexEngine* eng = vex_engine_create(640, 360, 128);
+  CHECK(eng != nullptr, "create engine");
+
+  nlohmann::json tl = {
+      {"width", 640},
+      {"height", 360},
+      {"fpsNum", 30},
+      {"fpsDen", 1},
+      {"tracks",
+       {
+           {{"id", "v1"}, {"kind", "video"}, {"order", 0}, {"muted", false}, {"hidden", false}, {"volume", 1.0}},
+           {{"id", "t1"}, {"kind", "text"}, {"order", 1}, {"muted", false}, {"hidden", false}, {"volume", 1.0}},
+       }},
+      {"clips",
+       {
+           {
+               {"id", "c1"},
+               {"trackId", "v1"},
+               {"kind", "video"},
+               {"sourcePath", src_mp4},
+               {"audioSourcePath", src_mp4},
+               {"timelineStartUs", 0},
+               {"durationUs", 1200000},
+               {"sourceInUs", 200000},
+               {"speed", 1.0},
+               {"volume", 0.8},
+               {"fadeInUs", 100000},
+               {"fadeOutUs", 100000},
+               {"effects", {{"brightness", 0.05}, {"contrast", 1.1}, {"saturation", 1.0}, {"blurRadius", 2.0}}},
+               {"transitionIn", {{"kind", "cross_dissolve"}, {"durationUs", 200000}}},
+               {"transitionOut", {{"kind", "fade_black"}, {"durationUs", 200000}}},
+           },
+           {
+               {"id", "txt1"},
+               {"trackId", "t1"},
+               {"kind", "text"},
+               {"timelineStartUs", 100000},
+               {"durationUs", 900000},
+               {"text", {{"content", "VEXUMI TEST"}, {"fontSize", 64.0}, {"colorArgb", 0xFFFFFFFF}, {"strokeEnabled", true}, {"strokeColorArgb", 0xFF000000}, {"strokeWidth", 2.0}, {"shadowEnabled", true}, {"animation", "wordHighlight"}, {"highlightColorArgb", 0xFF00C2FF}, {"wordTimings", {{{"word", "VEXUMI"}, {"startOffsetUs", 0}, {"endOffsetUs", 500000}}, {{"word", "TEST"}, {"startOffsetUs", 500000}, {"endOffsetUs", 900000}}}}}},
+           },
+       }},
+  };
+  const std::string tl_str = tl.dump();
+  CHECK(vex_engine_sync_timeline_json(eng, tl_str.c_str()), "sync timeline");
+
+  std::vector<uint8_t> frame(640 * 360 * 4, 0);
+  CHECK(vex_engine_render_frame_bgra(eng, 500000, 640, 360, frame.data()),
+        "render frame at 0.5s");
+  int non_black = 0;
+  for (size_t i = 0; i < frame.size(); i += 4) {
+    if (frame[i] > 10 || frame[i + 1] > 10 || frame[i + 2] > 10) non_black++;
+  }
+  CHECK(non_black > 50000, "rendered frame contains visible pixels");
+
+  // Text stroke + word-highlight rendering: the active word changes over time,
+  // so frames rendered at two word timings must differ.
+  {
+    nlohmann::json text_tl = {
+        {"width", 640},
+        {"height", 360},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"tracks", {{{"id", "t1"}, {"kind", "text"}, {"order", 0}}}},
+        {"clips",
+         {{{"id", "txt"},
+           {"trackId", "t1"},
+           {"kind", "text"},
+           {"timelineStartUs", 0},
+           {"durationUs", 2000000},
+           {"text",
+            {{"content", "VEXUMI TEST"},
+             {"fontSize", 64.0},
+             {"colorArgb", 0xFFFFFFFF},
+             {"strokeEnabled", true},
+             {"strokeColorArgb", 0xFF000000},
+             {"strokeWidth", 3.0},
+             {"animation", "wordHighlight"},
+             {"highlightColorArgb", 0xFF00C2FF},
+             {"wordTimings",
+              {{{"word", "VEXUMI"},
+                {"startOffsetUs", 0},
+                {"endOffsetUs", 600000}},
+               {{"word", "TEST"},
+                {"startOffsetUs", 600000},
+                {"endOffsetUs", 1200000}}}}}}}}},
+    };
+    CHECK(vex_engine_sync_timeline_json(eng, text_tl.dump().c_str()),
+          "sync text-only timeline");
+    std::vector<uint8_t> word_a(640 * 360 * 4, 0);
+    std::vector<uint8_t> word_b(640 * 360 * 4, 0);
+    CHECK(vex_engine_render_frame_bgra(eng, 300000, 640, 360, word_a.data()),
+          "render first highlighted word");
+    CHECK(vex_engine_render_frame_bgra(eng, 900000, 640, 360, word_b.data()),
+          "render second highlighted word");
+    size_t diff = 0;
+    for (size_t i = 0; i < word_a.size(); ++i) {
+      if (word_a[i] != word_b[i]) ++diff;
+    }
+    CHECK(diff > 1000, "word highlight changes the rendered text");
+    CHECK(vex_engine_sync_timeline_json(eng, tl_str.c_str()),
+          "restore main timeline");
+  }
+
+  nlohmann::json exp_spec = {
+      {"outputPath", out_mp4},
+      {"width", 640},
+      {"height", 360},
+      {"fpsNum", 30},
+      {"fpsDen", 1},
+      {"videoBitrateKbps", 1500},
+      {"audioBitrateKbps", 128},
+      {"preferredEncoder", "auto"},
+      {"timeline", tl},
+  };
+  VexExportJob* job = vex_export_start(eng, exp_spec.dump().c_str());
+  CHECK(job != nullptr, "start export job");
+
+  VexExportStatus st{};
+  for (int iter = 0; iter < 300; ++iter) {
+    vex_export_poll(job, &st);
+    if (st.state >= 2) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::cout << "Export state=" << st.state << " encoder=" << st.selected_encoder
+            << " frames=" << st.current_frame << "/" << st.total_frames
+            << " elapsedMs=" << st.elapsed_ms << " err=" << st.error_message << "\n";
+  CHECK(st.state == 2, "export completed cleanly");
+  vex_export_destroy(job);
+
+  VexMediaInfo out_info{};
+  CHECK(vex_probe_media(out_mp4.c_str(), &out_info), "probe exported MP4");
+  CHECK(out_info.valid == 1 && out_info.has_video == 1 && out_info.has_audio == 1,
+        "exported MP4 has valid video and audio");
+  CHECK(out_info.width == 640 && out_info.height == 360, "exported MP4 dimensions");
+  CHECK(out_info.duration_us >= 1000000 && out_info.duration_us <= 1400000,
+        "exported MP4 matches trimmed duration ~1.2s");
+
+  const float full_peak = decoded_audio_peak(out_mp4);
+  CHECK(full_peak > 0.05f, "full-volume MP4 contains a real audio signal");
+  CHECK(has_synced_streams(out_mp4), "full-volume MP4 timing");
+  vex_engine_set_audio_gain(eng, 0.0f, true);
+  for (const float gain : {0.0f, 0.25f, 0.5f, 1.0f}) {
+    const std::string path =
+        (tmp_dir / ("master-" + std::to_string(gain) + ".mp4")).string();
+    auto spec = exp_spec;
+    spec["outputPath"] = path;
+    spec["timeline"]["masterGain"] = gain;
+    VexExportJob* gain_job = vex_export_start(eng, spec.dump().c_str());
+    CHECK(gain_job != nullptr, "start MP4 master volume export");
+    VexExportStatus gain_status{};
+    for (int iteration = 0; iteration < 300; ++iteration) {
+      vex_export_poll(gain_job, &gain_status);
+      if (gain_status.state >= 2) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    vex_export_destroy(gain_job);
+    CHECK(gain_status.state == 2, "master volume MP4 completes");
+    const float peak = decoded_audio_peak(path);
+    const float ratio = peak / full_peak;
+    std::cout << "Master MP4 gain " << gain << ": decoded peak " << peak
+              << ", full-volume ratio " << ratio << "\n";
+    CHECK(peak >= 0.0f && std::abs(ratio - gain) < (gain == 0 ? 0.001f : 0.08f),
+          "decoded MP4 amplitude follows project master with muted monitor");
+    CHECK(has_synced_streams(path), "master volume preserves MP4 A/V sync");
+  }
+
+  {
+    using vexumi::AudioMixer;
+    vexumi::TimelineSnapshot snapshot;
+    std::string parse_error;
+    CHECK(vexumi::TimelineSnapshot::parse_from_json(tl_str, snapshot, parse_error),
+          "playback test timeline parses");
+    constexpr int frames = 512;
+    std::array<float, frames * AudioMixer::kChannels> samples{};
+    std::array<float, frames * AudioMixer::kChannels> reference{};
+    vexumi::MediaDecoderPool pool;
+    AudioMixer mixer;
+    const auto mix = [&](int64_t start, float master, float monitor, auto& out) {
+      snapshot.master_gain = master;
+      return mixer.mix_block(snapshot, start, frames, pool, out.data(),
+                             monitor, true);
+    };
+    CHECK(mix(280000, 1.0f, 1.0f, reference), "playback mixer reads PCM");
+    for (float gain : {0.25f, 0.5f, 1.0f, 0.0f}) {
+      mixer.reset_gain();
+      CHECK(mix(280000, gain, 1.0f, samples), "playback master gain PCM");
+      for (size_t i = 0; i < samples.size(); ++i) {
+        CHECK(std::isfinite(samples[i]) &&
+              std::abs(samples[i] - reference[i] * gain) < 0.001f,
+              "playback PCM amplitude follows master gain");
+      }
+    }
+    mixer.reset_gain();
+    CHECK(mix(280000, 0.5f, 0.5f, samples), "preview monitor PCM");
+    for (size_t i = 0; i < samples.size(); ++i) {
+      CHECK(std::abs(samples[i] - reference[i] * 0.25f) < 0.001f,
+            "preview monitor multiplies playback master gain");
+    }
+
+    mixer.reset_gain();
+    CHECK(mix(280000, 1.0f, 1.0f, samples), "initialize playback gain");
+    CHECK(mix(280000, 0.0f, 1.0f, samples), "mute ramps through PCM");
+    float early_energy = 0.0f;
+    for (int frame = 0; frame < frames; ++frame) {
+      const float gain = std::max(0.0f, 1.0f - (frame + 1) / 240.0f);
+      for (int ch = 0; ch < AudioMixer::kChannels; ++ch) {
+        const size_t i = frame * AudioMixer::kChannels + ch;
+        early_energy += std::abs(samples[i]);
+        CHECK(std::abs(samples[i] - reference[i] * gain) < 0.001f,
+              "mute reaches zero on its sample ramp");
+      }
+    }
+    CHECK(early_energy > 0.1f, "mute does not jump directly to silence");
+    CHECK(mix(280000, 1.0f, 1.0f, samples), "unmute ramps through PCM");
+    CHECK(std::abs(samples.back() - reference.back()) < 0.001f,
+          "unmute reaches full gain");
+    mixer.reset_gain();
+    CHECK(mix(280000, std::numeric_limits<float>::quiet_NaN(), 1.0f, samples),
+          "nonfinite gain still consumes audio");
+    CHECK(std::all_of(samples.begin(), samples.end(),
+                      [](float sample) { return sample == 0.0f; }),
+          "nonfinite gain produces finite silence");
+  }
+  vex_engine_set_audio_gain(eng, 1.0f, true);
+
+  // Verify fade_black at clip tail (t = 1.19s -> near black)
+  std::vector<uint8_t> tail_frame(640 * 360 * 4, 255);
+  CHECK(vex_engine_render_frame_bgra(eng, 1190000, 640, 360, tail_frame.data()),
+        "render fade_black tail frame");
+  uint64_t luma_sum = 0;
+  for (size_t i = 0; i < tail_frame.size(); i += 4) {
+    luma_sum += tail_frame[i] + tail_frame[i + 1] + tail_frame[i + 2];
+  }
+  double avg_channel = static_cast<double>(luma_sum) / (640.0 * 360.0 * 3.0);
+  CHECK(avg_channel < 40.0, "fade_black darkened tail frame");
+
+  {
+    constexpr int width = 180;
+    constexpr int height = 320;
+    std::vector<uint8_t> pixels(width * height * 4);
+    CHECK(vex_engine_sync_timeline_json(eng, vertical.dump().c_str()) &&
+          vex_engine_render_frame_bgra(eng, 150000, width, height, pixels.data()) &&
+          has_vertical_regions(pixels, width, height),
+          "CPU compositor renders separate source crops at their destinations");
+    const auto* blend = pixel_at(pixels, width, height, 0.497, 0.87);
+    CHECK(blend[0] > 50 && blend[2] > 50, "background contains real blurred pixels");
+
+    const double moved_camera[] = {0.5, 0, 0, 0.5, 0.05, 0.76, 0.4, 0.15};
+    CHECK(vex_engine_preview_clip_geometry(eng, "camera", moved_camera) &&
+          vex_engine_render_frame_bgra(eng, 150000, width, height, pixels.data()),
+          "transient geometry updates the active native composition");
+    const auto* moved = pixel_at(pixels, width, height, 0.25, 0.83);
+    CHECK(moved[1] > 200 && moved[2] < 50 && moved[0] < 50,
+          "camera moves independently of the main image");
+
+    auto fit = vertical;
+    fit["clips"].erase(0);
+    fit["clips"][0]["placement"]["fill"] = false;
+    CHECK(vex_engine_sync_timeline_json(eng, fit.dump().c_str()) &&
+          vex_engine_render_frame_bgra(eng, 150000, width, height, pixels.data()),
+          "render aspect-fit and solid backdrop");
+    const auto* letterbox = pixel_at(pixels, width, height, 0.5, 0.24);
+    CHECK(letterbox[0] == 0x44 && letterbox[1] == 0x33 && letterbox[2] == 0x22,
+          "fit preserves aspect inside its placement and uses project background");
+
+    VexMediaInfo rotated_info{};
+    CHECK(vex_probe_media(rotated_path.c_str(), &rotated_info) &&
+          rotated_info.width == 360 && rotated_info.height == 640 &&
+          rotated_info.rotation_deg == 90, "video probe returns the oriented frame size");
+    auto rotated = vertical;
+    auto rotated_main = rotated["clips"][1];
+    rotated_main["sourcePath"] = rotated_path;
+    rotated_main["placement"] = {{"fill", true}};
+    rotated["clips"] = nlohmann::json::array({rotated_main});
+    CHECK(vex_engine_sync_timeline_json(eng, rotated.dump().c_str()) &&
+          vex_engine_render_frame_bgra(eng, 150000, width, height, pixels.data()),
+          "render crop against the oriented source frame");
+    const auto* rotated_crop = pixel_at(pixels, width, height, 0.5, 0.5);
+    CHECK(rotated_crop[0] > 200 && rotated_crop[1] < 50 && rotated_crop[2] < 50,
+          "crop reads the original blue quadrant after clockwise rotation");
+
+    CHECK(check_vertical_exports(eng, vertical, tmp_dir, regions_path) == 0,
+          "four real vertical studio exports passed");
+  }
+  vex_engine_destroy(eng);
+
+#if defined(_WIN32)
+  // Verify live D3D11 GPU compositor, shared DXGI handles, playback clock & WASAPI path
+  {
+    struct MockGpuHost {
+      VexEngineObtainGpuFrameFn cb = nullptr;
+      void* ud = nullptr;
+      std::atomic<int> notified{0};
+      std::atomic<bool> unregistered{false};
+    } host;
+
+    VexHostTextureCallbacks cbs{};
+    cbs.host_context = &host;
+    cbs.register_gpu_texture = [](void* ctx, VexEngineObtainGpuFrameFn cb,
+                                  void* ud) -> int64_t {
+      auto* h = static_cast<MockGpuHost*>(ctx);
+      h->cb = cb;
+      h->ud = ud;
+      return 42;
+    };
+    cbs.unregister_texture = [](void* ctx, int64_t tid) {
+      if (tid == 42) static_cast<MockGpuHost*>(ctx)->unregistered.store(true);
+    };
+    cbs.mark_frame_available = [](void* ctx, int64_t tid) -> bool {
+      if (tid == 42) {
+        static_cast<MockGpuHost*>(ctx)->notified.fetch_add(1);
+        return true;
+      }
+      return false;
+    };
+
+    vex_set_global_texture_host(&cbs);
+    VexEngine* gpu_eng = vex_engine_create(640, 360, 64);
+    CHECK(gpu_eng != nullptr, "create GPU-backed engine");
+    CHECK(vex_engine_get_texture_id(gpu_eng) == 42, "GPU texture id registered");
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, tl_str.c_str()),
+          "sync timeline on GPU engine");
+    vex_engine_seek_us(gpu_eng, 500000);
+
+    for (int i = 0; i < 60 && host.notified.load() < 2; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    VexPlaybackState pst{};
+    vex_engine_get_playback_state(gpu_eng, &pst);
+    std::cout << "GPU state: gpu=" << pst.gpu_accelerated
+              << " hwDecode=" << pst.hw_decode_active
+              << " frames=" << pst.frames_rendered
+              << " compositeUs=" << pst.last_composite_us << "\n";
+    CHECK(pst.gpu_accelerated == 1, "D3D11 GPU compositor active");
+    CHECK(pst.frames_rendered >= 1 && host.cb != nullptr,
+          "GPU render loop produced frames");
+    CHECK(pst.seek_requests >= 1, "seek request counter populated");
+    CHECK(pst.seek_completed >= 1, "seek completion counter populated");
+    CHECK(pst.stale_frames_dropped >= 0, "stale frame counter available");
+
+    const VexGpuFrame* gframe = host.cb(640, 360, host.ud);
+    CHECK(gframe != nullptr && gframe->handle != nullptr,
+          "acquired valid DXGI shared handle");
+    CHECK(gframe->width == 640 && gframe->height == 360,
+          "GPU surface matches requested size");
+    if (gframe->release_cb) gframe->release_cb(gframe->release_ctx);
+
+    // Resize & play briefly + step frame
+    const int before_resize = host.notified.load();
+    vex_engine_set_preview_size(gpu_eng, 320, 180);
+    for (int i = 0; i < 40 && host.notified.load() <= before_resize; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const VexGpuFrame* rframe = host.cb(320, 180, host.ud);
+    CHECK(rframe != nullptr && rframe->handle != nullptr &&
+              rframe->width == 320 && rframe->height == 180,
+          "resized D3D11 GPU surface to 320x180");
+    if (rframe->release_cb) rframe->release_cb(rframe->release_ctx);
+
+    vex_engine_seek_us(gpu_eng, 100000);
+    vex_engine_play(gpu_eng);
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    vex_engine_pause(gpu_eng);
+    VexPlaybackState play_st{};
+    vex_engine_get_playback_state(gpu_eng, &play_st);
+    CHECK(play_st.position_us > 100000, "playback advanced timeline position");
+
+    vex_engine_step_frame(gpu_eng, 1);
+    VexPlaybackState step_st{};
+    vex_engine_get_playback_state(gpu_eng, &step_st);
+    CHECK(step_st.position_us > play_st.position_us,
+          "step_frame(+1) advanced playhead by 1 frame");
+
+    // Regression: D3D11 GPU Playback + Move Clip, Trim, Change Track, Multi-Track,
+    // Undo/Redo, Rapid Edits, and Triple-Buffer Reader Protection (no black flicker).
+    vex_engine_set_preview_size(gpu_eng, 640, 360);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    vex_engine_seek_us(gpu_eng, 150000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    // Hold a front GPU frame open while the engine renders new timeline edits
+    const VexGpuFrame* held_frame = host.cb(640, 360, host.ud);
+    CHECK(held_frame != nullptr && held_frame->handle != nullptr,
+          "acquired GPU frame to hold across live timeline edits");
+    HANDLE held_handle = held_frame->handle;
+    auto held_rel_cb = held_frame->release_cb;
+    void* held_rel_ctx = held_frame->release_ctx;
+
+    vex_engine_play(gpu_eng);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    // 1) Move clip during GPU playback
+    nlohmann::json tl_moved = tl;
+    tl_moved["clips"][0]["timelineStartUs"] = 50000;
+    tl_moved["clips"][0]["durationUs"] = 1600000;
+    tl_moved["clips"][0]["transitionIn"]["kind"] = "none";
+    tl_moved["clips"][0]["transitionOut"]["kind"] = "none";
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, tl_moved.dump().c_str()),
+          "GPU playback + Move Clip");
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    // 2) Trim clip during GPU playback
+    nlohmann::json tl_trimmed = tl_moved;
+    tl_trimmed["clips"][0]["sourceInUs"] = 300000;
+    tl_trimmed["clips"][0]["durationUs"] = 1400000;
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, tl_trimmed.dump().c_str()),
+          "GPU playback + Trim Clip");
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    // 3) Change track + multi-track same-source overlap during GPU playback
+    nlohmann::json tl_multitrack = tl_trimmed;
+    tl_multitrack["tracks"].push_back(
+        {{"id", "v2"}, {"kind", "video"}, {"order", 2}, {"muted", false}, {"hidden", false}, {"volume", 1.0}});
+    tl_multitrack["clips"][0]["trackId"] = "v2";
+    tl_multitrack["clips"].push_back({
+        {"id", "c_bg"},
+        {"trackId", "v1"},
+        {"kind", "video"},
+        {"sourcePath", src_mp4},
+        {"audioSourcePath", src_mp4},
+        {"timelineStartUs", 0},
+        {"durationUs", 1800000},
+        {"sourceInUs", 0},
+        {"speed", 1.0},
+        {"volume", 0.5},
+    });
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, tl_multitrack.dump().c_str()),
+          "GPU playback + Change Track & Multi-track same source");
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    // 4) Undo / Redo during GPU playback
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, tl_trimmed.dump().c_str()),
+          "GPU playback + Undo to trimmed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, tl_multitrack.dump().c_str()),
+          "GPU playback + Redo to multitrack");
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    // Verify held GPU surface was NOT cleared to black while subsequent frames rendered
+    int held_non_black = 0;
+    CHECK(readback_shared_d3d11_texture_non_black(held_handle, 640, 360,
+                                                  &held_non_black),
+          "readback held DXGI shared texture");
+    CHECK(held_non_black > 50000,
+          "held DXGI shared texture remained intact and non-black across edits");
+    if (held_rel_cb) held_rel_cb(held_rel_ctx);
+
+    // Also verify current front GPU surface is valid and non-black
+    const VexGpuFrame* cur_gpu_frame = host.cb(640, 360, host.ud);
+    CHECK(cur_gpu_frame != nullptr && cur_gpu_frame->handle != nullptr,
+          "acquire current GPU frame after playback edits");
+    int cur_non_black = 0;
+    CHECK(readback_shared_d3d11_texture_non_black(cur_gpu_frame->handle, 640,
+                                                  360, &cur_non_black),
+          "readback current DXGI shared texture after edits");
+    CHECK(cur_non_black > 50000,
+          "current DXGI shared texture after playback edits is non-black");
+    if (cur_gpu_frame->release_cb) {
+      cur_gpu_frame->release_cb(cur_gpu_frame->release_ctx);
+    }
+
+    vex_engine_pause(gpu_eng);
+    constexpr int vertical_w = 180;
+    constexpr int vertical_h = 320;
+    vex_engine_set_preview_size(gpu_eng, vertical_w, vertical_h);
+    CHECK(vex_engine_sync_timeline_json(gpu_eng, vertical.dump().c_str()),
+          "sync vertical composition to D3D11");
+    vex_engine_get_playback_state(gpu_eng, &pst);
+    const auto seek_before = pst.seek_completed;
+    vex_engine_seek_us(gpu_eng, 150000);
+    for (int attempt = 0; attempt < 80; ++attempt) {
+      vex_engine_get_playback_state(gpu_eng, &pst);
+      if (pst.seek_completed > seek_before) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK(pst.seek_completed > seek_before, "D3D11 vertical frame finished");
+    const VexGpuFrame* surface = host.cb(vertical_w, vertical_h, host.ud);
+    CHECK(surface != nullptr, "D3D11 vertical frame is available");
+    std::vector<uint8_t> gpu_pixels;
+    int non_black_vertical = 0;
+    CHECK(readback_shared_d3d11_texture_non_black(
+          surface->handle, vertical_w, vertical_h, &non_black_vertical, &gpu_pixels),
+          "read the D3D11 vertical frame");
+    if (surface->release_cb) surface->release_cb(surface->release_ctx);
+    CHECK(has_vertical_regions(gpu_pixels, vertical_w, vertical_h),
+          "D3D11 vertical foreground regions contain the expected colors");
+    std::vector<uint8_t> cpu_pixels(vertical_w * vertical_h * 4);
+    CHECK(vex_engine_render_frame_bgra(
+          gpu_eng, 150000, vertical_w, vertical_h, cpu_pixels.data()),
+          "render CPU reference at the same timestamp");
+    uint64_t distance = 0;
+    for (size_t i = 0; i < cpu_pixels.size(); ++i) {
+      distance += std::abs(static_cast<int>(cpu_pixels[i]) - gpu_pixels[i]);
+    }
+    const double mean_error = static_cast<double>(distance) / cpu_pixels.size();
+    std::cout << "Vertical CPU/D3D11 mean channel error: " << mean_error << "\n";
+    CHECK(mean_error < 3.0, "vertical CPU/D3D11 pixel parity within 3 levels");
+    vex_engine_destroy(gpu_eng);
+    vex_clear_global_texture_host();
+    CHECK(host.unregistered.load(), "GPU texture unregistered on engine destroy");
+  }
+#endif
+
+  // Regression suite on CPU PixelBuffer host:
+  // Playback + Move Clip, Trim, Change Track, Undo/Redo, Rapid consecutive edits,
+  // Frame pacing verification (no dirty_frame spin loop), Monotonic decode PTS,
+  // Scrubbing after edits, and Re-export after edits.
+  {
+    struct MockPixelHost {
+      VexEngineCopyPixelFrameFn cb = nullptr;
+      void* ud = nullptr;
+      std::mutex mu;
+      std::atomic<int> notified{0};
+      std::atomic<int> black_frames_seen{0};
+      std::atomic<bool> unregistered{false};
+    } px_host;
+
+    VexHostTextureCallbacks px_cbs{};
+    px_cbs.host_context = &px_host;
+    px_cbs.register_pixel_texture = [](void* ctx, VexEngineCopyPixelFrameFn cb,
+                                       void* ud) -> int64_t {
+      auto* h = static_cast<MockPixelHost*>(ctx);
+      std::lock_guard<std::mutex> lock(h->mu);
+      h->cb = cb;
+      h->ud = ud;
+      return 77;
+    };
+    px_cbs.unregister_texture = [](void* ctx, int64_t tid) {
+      if (tid == 77) static_cast<MockPixelHost*>(ctx)->unregistered.store(true);
+    };
+    px_cbs.mark_frame_available = [](void* ctx, int64_t tid) -> bool {
+      if (tid != 77) return false;
+      auto* h = static_cast<MockPixelHost*>(ctx);
+      std::lock_guard<std::mutex> lock(h->mu);
+      if (h->cb && h->ud) {
+        const VexPixelFrame* pf = h->cb(640, 360, h->ud);
+        if (!pf || !pf->bgra_data || pf->width != 640 || pf->height != 360) {
+          h->black_frames_seen.fetch_add(1);
+        } else {
+          int nb = count_non_black_pixels(pf->bgra_data, pf->width * pf->height * 4);
+          if (nb < 50000) {
+            h->black_frames_seen.fetch_add(1);
+          }
+          if (pf->release_cb) pf->release_cb(pf->release_ctx);
+        }
+      }
+      h->notified.fetch_add(1);
+      return true;
+    };
+
+    vex_set_global_texture_host(&px_cbs);
+    VexEngine* cpu_eng = vex_engine_create(640, 360, 64);
+    CHECK(cpu_eng != nullptr, "create CPU pixel-buffer engine");
+    CHECK(vex_engine_get_texture_id(cpu_eng) == 77,
+          "CPU pixel texture id registered");
+
+    nlohmann::json base_tl = {
+        {"width", 640},
+        {"height", 360},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"tracks",
+         {
+             {{"id", "v1"}, {"kind", "video"}, {"order", 0}, {"muted", false}, {"hidden", false}, {"volume", 1.0}},
+             {{"id", "v2"}, {"kind", "video"}, {"order", 1}, {"muted", false}, {"hidden", false}, {"volume", 1.0}},
+         }},
+        {"clips",
+         {{
+             {"id", "clip_main"},
+             {"trackId", "v1"},
+             {"kind", "video"},
+             {"sourcePath", src_mp4},
+             {"audioSourcePath", src_mp4},
+             {"timelineStartUs", 0},
+             {"durationUs", 1800000},
+             {"sourceInUs", 0},
+             {"speed", 1.0},
+             {"volume", 0.8},
+         }}},
+    };
+
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, base_tl.dump().c_str()),
+          "sync base timeline on CPU engine");
+    for (int i = 0; i < 40 && px_host.notified.load() < 1; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    CHECK(px_host.notified.load() >= 1, "initial frame rendered on CPU engine");
+    CHECK(px_host.black_frames_seen.load() == 0,
+          "initial CPU frame has no black flicker");
+
+    // Start playback and perform timeline edits during active playback
+    vex_engine_seek_us(cpu_eng, 100000);
+    vex_engine_play(cpu_eng);
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+
+    // A) Playback + Move Clip
+    nlohmann::json move_tl = base_tl;
+    move_tl["clips"][0]["timelineStartUs"] = 40000;
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, move_tl.dump().c_str()),
+          "CPU playback + Move Clip");
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+
+    // Verify render_loop is properly paced after timeline edit (not spinning at 1000+ Hz)
+    VexPlaybackState st_before_pace{};
+    vex_engine_get_playback_state(cpu_eng, &st_before_pace);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    VexPlaybackState st_after_pace{};
+    vex_engine_get_playback_state(cpu_eng, &st_after_pace);
+    const int64_t frames_in_100ms =
+        st_after_pace.frames_rendered - st_before_pace.frames_rendered;
+    CHECK(frames_in_100ms >= 1 && frames_in_100ms <= 12,
+          "render_loop stays paced at ~30fps after timeline edit during playback");
+
+    // B) Playback + Trim Clip
+    nlohmann::json trim_tl = move_tl;
+    trim_tl["clips"][0]["sourceInUs"] = 120000;
+    trim_tl["clips"][0]["durationUs"] = 1600000;
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, trim_tl.dump().c_str()),
+          "CPU playback + Trim Clip");
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+
+    // C) Playback + Change Track
+    nlohmann::json track_tl = trim_tl;
+    track_tl["clips"][0]["trackId"] = "v2";
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, track_tl.dump().c_str()),
+          "CPU playback + Change Track (v1 -> v2)");
+    std::this_thread::sleep_for(std::chrono::milliseconds(70));
+
+    // D) Playback + Undo / Redo
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, trim_tl.dump().c_str()),
+          "CPU playback + Undo");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, track_tl.dump().c_str()),
+          "CPU playback + Redo");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // E) Rapid consecutive timeline updates during playback (25 rapid edits)
+    for (int k = 0; k < 25; ++k) {
+      nlohmann::json rapid_tl = track_tl;
+      rapid_tl["clips"][0]["timelineStartUs"] = (k % 5) * 10000;
+      rapid_tl["clips"][0]["sourceInUs"] = (k % 6) * 20000;
+      rapid_tl["clips"][0]["trackId"] = (k % 2 == 0) ? "v1" : "v2";
+      CHECK(vex_engine_sync_timeline_json(cpu_eng, rapid_tl.dump().c_str()),
+            "rapid consecutive timeline sync during playback");
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    vex_engine_pause(cpu_eng);
+
+    CHECK(px_host.black_frames_seen.load() == 0,
+          "zero black/empty frames published across all playback timeline edits");
+
+    // F) Scrubbing after editing + monotonic frame progression check
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, base_tl.dump().c_str()),
+          "restore base timeline for scrubbing monotonicity check");
+    double prev_cx = -1.0;
+    for (int step = 0; step < 12; ++step) {
+      const int64_t ts_us = step * 80000;  // 0.0s .. 0.88s
+      vex_engine_seek_us(cpu_eng, ts_us);
+      std::vector<uint8_t> scrub_buf(640 * 360 * 4, 0);
+      CHECK(vex_engine_render_frame_bgra(cpu_eng, ts_us, 640, 360,
+                                         scrub_buf.data()),
+            "render frame during scrubbing after edit");
+      CHECK(count_non_black_pixels(scrub_buf.data(), scrub_buf.size()) > 50000,
+            "scrubbed frame after edit is non-black");
+      double cx = compute_orange_box_x_centroid(scrub_buf.data(), 640, 360);
+      CHECK(cx > 0.0, "detected moving orange box in scrubbed frame");
+      if (prev_cx >= 0.0) {
+        CHECK(cx >= prev_cx - 0.5,
+              "moving box X-centroid advances monotonically without backward frame flicker");
+      }
+      prev_cx = cx;
+    }
+
+    // G) Re-export after timeline edits
+    const std::string out_mp4_after_edits =
+        (tmp_dir / "exported_after_edits.mp4").string();
+    std::remove(out_mp4_after_edits.c_str());
+    nlohmann::json edited_for_export = base_tl;
+    edited_for_export["clips"][0]["timelineStartUs"] = 0;
+    edited_for_export["clips"][0]["sourceInUs"] = 200000;
+    edited_for_export["clips"][0]["durationUs"] = 1000000;  // 1.0s
+    CHECK(vex_engine_sync_timeline_json(cpu_eng,
+                                        edited_for_export.dump().c_str()),
+          "sync edited 1.0s timeline before second export");
+
+    nlohmann::json exp2_spec = {
+        {"outputPath", out_mp4_after_edits},
+        {"width", 640},
+        {"height", 360},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"videoBitrateKbps", 1500},
+        {"audioBitrateKbps", 128},
+        {"preferredEncoder", "auto"},
+        {"timeline", edited_for_export},
+    };
+    VexExportJob* job2 = vex_export_start(cpu_eng, exp2_spec.dump().c_str());
+    CHECK(job2 != nullptr, "start second export job after edits");
+    VexExportStatus st2{};
+    for (int iter = 0; iter < 300; ++iter) {
+      vex_export_poll(job2, &st2);
+      if (st2.state >= 2) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    CHECK(st2.state == 2, "second export after timeline edits completed cleanly");
+    vex_export_destroy(job2);
+
+    VexMediaInfo out2_info{};
+    CHECK(vex_probe_media(out_mp4_after_edits.c_str(), &out2_info),
+          "probe second exported MP4");
+    CHECK(out2_info.valid == 1 && out2_info.has_video == 1 &&
+              out2_info.duration_us >= 850000 &&
+              out2_info.duration_us <= 1200000,
+          "second exported MP4 matches edited ~1.0s duration");
+    std::remove(out_mp4_after_edits.c_str());
+
+    // H) Keyframe animation evaluation (Transform & Opacity across multiple tracks)
+    nlohmann::json kf_tl = base_tl;
+    kf_tl["clips"][0]["timelineStartUs"] = 0;
+    kf_tl["clips"][0]["sourceInUs"] = 0;
+    kf_tl["clips"][0]["durationUs"] = 1000000;
+    kf_tl["clips"][0]["transform"] = {
+        {"posX", 0.0},
+        {"posY", 0.0},
+        {"scaleX", 1.0},
+        {"scaleY", 1.0},
+        {"rotationDeg", 0.0},
+        {"opacity", 1.0},
+        {"keyframes",
+         {
+             {"opacity",
+              {
+                  {"enabled", true},
+                  {"keyframes",
+                   nlohmann::json::array({
+                       {{"id", "k1"},
+                        {"offsetUs", 0},
+                        {"value", 0.1},
+                        {"interpolation", "linear"}},
+                       {{"id", "k2"},
+                        {"offsetUs", 1000000},
+                        {"value", 1.0},
+                        {"interpolation", "linear"}},
+                   })},
+              }},
+             {"scaleX",
+              {
+                  {"enabled", true},
+                  {"keyframes",
+                   nlohmann::json::array({
+                       {{"id", "s1"},
+                        {"offsetUs", 0},
+                        {"value", 0.25},
+                        {"interpolation", "ease_in_out"}},
+                       {{"id", "s2"},
+                        {"offsetUs", 1000000},
+                        {"value", 1.0},
+                        {"interpolation", "ease_in_out"}},
+                   })},
+              }},
+             {"scaleY",
+              {
+                  {"enabled", true},
+                  {"keyframes",
+                   nlohmann::json::array({
+                       {{"id", "sy1"},
+                        {"offsetUs", 0},
+                        {"value", 0.25},
+                        {"interpolation", "ease_in_out"}},
+                       {{"id", "sy2"},
+                        {"offsetUs", 1000000},
+                        {"value", 1.0},
+                        {"interpolation", "ease_in_out"}},
+                   })},
+              }},
+         }},
+    };
+    CHECK(vex_engine_sync_timeline_json(cpu_eng, kf_tl.dump().c_str()),
+          "sync keyframed timeline JSON");
+
+    std::vector<uint8_t> kf_start_buf(640 * 360 * 4, 0);
+    std::vector<uint8_t> kf_mid_buf(640 * 360 * 4, 0);
+    std::vector<uint8_t> kf_end_buf(640 * 360 * 4, 0);
+    CHECK(vex_engine_render_frame_bgra(cpu_eng, 0, 640, 360,
+                                       kf_start_buf.data()),
+          "render keyframe at t=0.0s");
+    CHECK(vex_engine_render_frame_bgra(cpu_eng, 500000, 640, 360,
+                                       kf_mid_buf.data()),
+          "render keyframe at t=0.5s");
+    CHECK(vex_engine_render_frame_bgra(cpu_eng, 990000, 640, 360,
+                                       kf_end_buf.data()),
+          "render keyframe at t=0.99s");
+
+    const int nb_start =
+        count_non_black_pixels(kf_start_buf.data(), kf_start_buf.size());
+    const int nb_mid =
+        count_non_black_pixels(kf_mid_buf.data(), kf_mid_buf.size());
+    const int nb_end =
+        count_non_black_pixels(kf_end_buf.data(), kf_end_buf.size());
+    CHECK(nb_start > 1000 && nb_mid > nb_start * 2 && nb_end > nb_mid * 2,
+          "keyframed scale & opacity monotonically increase active pixel coverage across 0s -> 0.5s -> 1.0s");
+
+    vex_engine_destroy(cpu_eng);
+    vex_clear_global_texture_host();
+    CHECK(px_host.unregistered.load(),
+          "CPU pixel texture unregistered on engine destroy");
+  }
+
+  std::remove(src_mp4.c_str());
+  std::remove(proxy_mp4.c_str());
+  std::remove(thumb_png.c_str());
+  std::remove(out_mp4.c_str());
+  std::cout << "ALL C++ ENGINE TESTS PASSED!\n";
+  return 0;
+}

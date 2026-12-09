@@ -1,0 +1,875 @@
+#include "media_decoder.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavcodec/packet.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+
+#include "rational_time.hpp"
+
+namespace vexumi {
+namespace {
+
+int32_t get_stream_rotation_deg(const AVStream* stream) {
+  if (!stream || !stream->codecpar) return 0;
+  const AVPacketSideData* sd = av_packet_side_data_get(
+      stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+      AV_PKT_DATA_DISPLAYMATRIX);
+  if (!sd || sd->size < 9 * sizeof(int32_t)) return 0;
+  double theta = -av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
+  if (std::isnan(theta)) return 0;
+  int deg = static_cast<int>(std::llround(theta)) % 360;
+  if (deg < 0) deg += 360;
+  if (std::abs(deg - 90) <= 2) return 90;
+  if (std::abs(deg - 180) <= 2) return 180;
+  if (std::abs(deg - 270) <= 2) return 270;
+  return 0;
+}
+
+std::shared_ptr<BgraFrame> rotate_bgra_frame(const uint8_t* src,
+                                             int32_t src_w,
+                                             int32_t src_h,
+                                             int32_t src_stride,
+                                             int32_t rotation_deg,
+                                             int64_t pts_us) {
+  auto out = std::make_shared<BgraFrame>();
+  out->pts_us = pts_us;
+  if (rotation_deg == 90 || rotation_deg == 270) {
+    out->width = src_h;
+    out->height = src_w;
+  } else {
+    out->width = src_w;
+    out->height = src_h;
+  }
+  out->pixels.resize(static_cast<size_t>(out->width) *
+                     static_cast<size_t>(out->height) * 4);
+  const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
+  const int32_t s_pitch = src_stride / 4;
+  uint32_t* d32 = reinterpret_cast<uint32_t*>(out->pixels.data());
+
+  if (rotation_deg == 0) {
+    for (int32_t y = 0; y < src_h; ++y) {
+      std::memcpy(out->pixels.data() + static_cast<size_t>(y) * src_w * 4,
+                  src + static_cast<size_t>(y) * src_stride,
+                  static_cast<size_t>(src_w) * 4);
+    }
+  } else if (rotation_deg == 90) {
+    for (int32_t y = 0; y < src_h; ++y) {
+      for (int32_t x = 0; x < src_w; ++x) {
+        int32_t dx = src_h - 1 - y;
+        int32_t dy = x;
+        d32[dy * out->width + dx] = s32[y * s_pitch + x];
+      }
+    }
+  } else if (rotation_deg == 180) {
+    for (int32_t y = 0; y < src_h; ++y) {
+      for (int32_t x = 0; x < src_w; ++x) {
+        int32_t dx = src_w - 1 - x;
+        int32_t dy = src_h - 1 - y;
+        d32[dy * out->width + dx] = s32[y * s_pitch + x];
+      }
+    }
+  } else if (rotation_deg == 270) {
+    for (int32_t y = 0; y < src_h; ++y) {
+      for (int32_t x = 0; x < src_w; ++x) {
+        int32_t dx = y;
+        int32_t dy = src_w - 1 - x;
+        d32[dy * out->width + dx] = s32[y * s_pitch + x];
+      }
+    }
+  }
+  return out;
+}
+
+#if defined(_WIN32)
+enum AVPixelFormat get_d3d11_format(AVCodecContext* /*ctx*/,
+                                    const enum AVPixelFormat* pix_fmts) {
+  for (const enum AVPixelFormat* p = pix_fmts; *p != AV_PIX_FMT_NONE; ++p) {
+    if (*p == AV_PIX_FMT_D3D11) {
+      return *p;
+    }
+  }
+  return pix_fmts[0];
+}
+#endif
+
+}  // namespace
+
+VideoSourceDecoder::VideoSourceDecoder(std::string path,
+                                       bool is_image,
+                                       bool enable_hw_accel)
+    : path_(std::move(path)),
+      is_image_(is_image),
+      enable_hw_accel_(enable_hw_accel) {
+  if (enable_hw_accel_ && !is_image_) {
+    if (!open_internal(true)) {
+      close_internal();
+      open_internal(false);
+    }
+  } else {
+    open_internal(false);
+  }
+}
+
+VideoSourceDecoder::~VideoSourceDecoder() {
+  std::lock_guard<std::mutex> lock(mu_);
+  close_internal();
+}
+
+void VideoSourceDecoder::close_internal() {
+  if (sws_ctx_) {
+    sws_freeContext(sws_ctx_);
+    sws_ctx_ = nullptr;
+  }
+  if (pkt_) av_packet_free(&pkt_);
+  if (best_raw_frame_) av_frame_free(&best_raw_frame_);
+  if (dec_frame_) av_frame_free(&dec_frame_);
+  if (hw_xfer_frame_) av_frame_free(&hw_xfer_frame_);
+  if (codec_ctx_) avcodec_free_context(&codec_ctx_);
+  if (hw_device_ctx_) av_buffer_unref(&hw_device_ctx_);
+  if (fmt_ctx_) avformat_close_input(&fmt_ctx_);
+  opened_ = false;
+  decoder_draining_ = false;
+}
+
+bool VideoSourceDecoder::open_internal(bool try_hw) {
+  if (avformat_open_input(&fmt_ctx_, path_.c_str(), nullptr, nullptr) < 0) {
+    return false;
+  }
+  if (avformat_find_stream_info(fmt_ctx_, nullptr) < 0) {
+    return false;
+  }
+  const AVCodec* dec = nullptr;
+  video_stream_idx_ =
+      av_find_best_stream(fmt_ctx_, AVMEDIA_TYPE_VIDEO, -1, -1, &dec, 0);
+  if (video_stream_idx_ < 0 || !dec) {
+    return false;
+  }
+
+  AVStream* vs = fmt_ctx_->streams[video_stream_idx_];
+  rotation_deg_ = get_stream_rotation_deg(vs);
+  out_width_ = vs->codecpar->width;
+  out_height_ = vs->codecpar->height;
+  if (rotation_deg_ == 90 || rotation_deg_ == 270) {
+    std::swap(out_width_, out_height_);
+  }
+
+  AVRational fr = (vs->avg_frame_rate.num > 0 && vs->avg_frame_rate.den > 0)
+                      ? vs->avg_frame_rate
+                      : vs->r_frame_rate;
+  if (fr.num > 0 && fr.den > 0) {
+    frame_duration_us_ = std::clamp<int64_t>(
+        (1000000LL * fr.den) / fr.num, int64_t{8000}, int64_t{100000});
+  } else {
+    frame_duration_us_ = 33333;
+  }
+
+  if (fmt_ctx_->duration != AV_NOPTS_VALUE && fmt_ctx_->duration > 0) {
+    duration_us_ = av_rescale_q(fmt_ctx_->duration, AV_TIME_BASE_Q,
+                                AVRational{1, 1000000});
+  } else if (vs->duration != AV_NOPTS_VALUE && vs->duration > 0) {
+    duration_us_ = pts_to_us(vs->duration, vs->time_base);
+  }
+
+  codec_ctx_ = avcodec_alloc_context3(dec);
+  if (!codec_ctx_) return false;
+  if (avcodec_parameters_to_context(codec_ctx_, vs->codecpar) < 0) return false;
+  codec_ctx_->thread_count = is_image_ ? 1 : 0;
+
+#if defined(_WIN32)
+  if (try_hw) {
+    if (av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_D3D11VA,
+                               nullptr, nullptr, 0) >= 0) {
+      codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
+      codec_ctx_->get_format = get_d3d11_format;
+    }
+  }
+#else
+  (void)try_hw;
+#endif
+
+  if (avcodec_open2(codec_ctx_, dec, nullptr) < 0) {
+    return false;
+  }
+
+  dec_frame_ = av_frame_alloc();
+  best_raw_frame_ = av_frame_alloc();
+  hw_xfer_frame_ = av_frame_alloc();
+  pkt_ = av_packet_alloc();
+  if (!dec_frame_ || !best_raw_frame_ || !hw_xfer_frame_ || !pkt_) return false;
+
+  decoder_draining_ = false;
+  opened_ = true;
+  return true;
+}
+
+std::shared_ptr<BgraFrame> VideoSourceDecoder::convert_avframe_to_bgra(
+    AVFrame* src_frame,
+    int64_t pts_us) {
+  AVFrame* sw_src = src_frame;
+  if (src_frame->format == AV_PIX_FMT_D3D11 ||
+      src_frame->hw_frames_ctx != nullptr) {
+    av_frame_unref(hw_xfer_frame_);
+    if (av_hwframe_transfer_data(hw_xfer_frame_, src_frame, 0) < 0) {
+      return nullptr;
+    }
+    sw_src = hw_xfer_frame_;
+  }
+
+  const int w = sw_src->width;
+  const int h = sw_src->height;
+  const auto pix_fmt = static_cast<AVPixelFormat>(sw_src->format);
+  if (w <= 0 || h <= 0 || pix_fmt == AV_PIX_FMT_NONE) return nullptr;
+
+  if (!sws_ctx_ || sws_src_w_ != w || sws_src_h_ != h ||
+      sws_src_fmt_ != sw_src->format) {
+    sws_ctx_ = sws_getCachedContext(sws_ctx_, w, h, pix_fmt, w, h,
+                                    AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr,
+                                    nullptr, nullptr);
+    sws_src_w_ = w;
+    sws_src_h_ = h;
+    sws_src_fmt_ = sw_src->format;
+  }
+  if (!sws_ctx_) return nullptr;
+
+  std::vector<uint8_t> temp(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+  uint8_t* dst_data[4] = {temp.data(), nullptr, nullptr, nullptr};
+  int dst_linesize[4] = {w * 4, 0, 0, 0};
+  sws_scale(sws_ctx_, sw_src->data, sw_src->linesize, 0, h, dst_data,
+            dst_linesize);
+
+  return rotate_bgra_frame(temp.data(), w, h, w * 4, rotation_deg_, pts_us);
+}
+
+std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
+    int64_t target_us,
+    FrameCache* cache) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!opened_) return nullptr;
+
+  if (is_image_) {
+    if (static_image_frame_) return static_image_frame_;
+    avcodec_flush_buffers(codec_ctx_);
+    while (av_read_frame(fmt_ctx_, pkt_) >= 0) {
+      if (pkt_->stream_index == video_stream_idx_) {
+        if (avcodec_send_packet(codec_ctx_, pkt_) >= 0) {
+          if (avcodec_receive_frame(codec_ctx_, dec_frame_) >= 0) {
+            static_image_frame_ = convert_avframe_to_bgra(dec_frame_, 0);
+            av_frame_unref(dec_frame_);
+            av_packet_unref(pkt_);
+            break;
+          }
+        }
+      }
+      av_packet_unref(pkt_);
+    }
+    if (!static_image_frame_) {
+      avcodec_send_packet(codec_ctx_, nullptr);
+      if (avcodec_receive_frame(codec_ctx_, dec_frame_) >= 0) {
+        static_image_frame_ = convert_avframe_to_bgra(dec_frame_, 0);
+        av_frame_unref(dec_frame_);
+      }
+    }
+    return static_image_frame_;
+  }
+
+  target_us = clamp_non_negative(target_us);
+  if (duration_us_ > 0 && target_us >= duration_us_) {
+    target_us = std::max<int64_t>(0, duration_us_ - 1000);
+  }
+
+  const int64_t half_frame_us =
+      std::max<int64_t>(18000, (frame_duration_us_ / 2) + 2500);
+  const bool is_forward_step =
+      (last_req_target_us_ >= 0 && target_us >= last_req_target_us_ &&
+       (target_us - last_req_target_us_) <=
+           std::max<int64_t>(250000, frame_duration_us_ * 4));
+
+  if (last_returned_frame_ &&
+      std::abs(last_returned_frame_->pts_us - target_us) <= half_frame_us) {
+    if (!is_forward_step ||
+        target_us <= last_returned_frame_->pts_us + half_frame_us) {
+      last_req_target_us_ = target_us;
+      return last_returned_frame_;
+    }
+  }
+
+  if (cache) {
+    if (auto cached = cache->find_nearest(path_, target_us, half_frame_us)) {
+      if (is_forward_step && last_returned_frame_ &&
+          cached->pts_us < last_returned_frame_->pts_us &&
+          std::abs(last_returned_frame_->pts_us - target_us) <=
+              frame_duration_us_ + 4000) {
+        last_req_target_us_ = target_us;
+        return last_returned_frame_;
+      }
+      last_req_target_us_ = target_us;
+      last_returned_frame_ = cached;
+      fallback_frame_ = cached;
+      return cached;
+    }
+  }
+
+  if (decoder_draining_ && last_frame_ && last_decoded_pts_us_ >= 0 &&
+      target_us >= last_decoded_pts_us_) {
+    last_req_target_us_ = target_us;
+    last_returned_frame_ = last_frame_;
+    return last_frame_;
+  }
+
+  AVStream* vs = fmt_ctx_->streams[video_stream_idx_];
+  const int64_t forward_window_us = 1500000;  // 1.5s sequential decode window
+  const bool need_seek =
+      last_decoded_pts_us_ < 0 || decoder_draining_ ||
+      target_us < last_decoded_pts_us_ - half_frame_us ||
+      (target_us - last_decoded_pts_us_) > forward_window_us;
+
+  if (!need_seek && last_frame_ && last_decoded_pts_us_ >= 0 &&
+      last_decoded_pts_us_ >= target_us - half_frame_us) {
+    last_req_target_us_ = target_us;
+    last_returned_frame_ = last_frame_;
+    return last_frame_;
+  }
+
+  auto run_decode_pass = [&](int64_t seek_target_us,
+                             bool do_seek) -> std::shared_ptr<const BgraFrame> {
+    if (do_seek) {
+      if (last_frame_) fallback_frame_ = last_frame_;
+      int64_t seek_ts =
+          us_to_pts(std::max<int64_t>(0, seek_target_us), vs->time_base);
+      av_seek_frame(fmt_ctx_, video_stream_idx_, seek_ts, AVSEEK_FLAG_BACKWARD);
+      avcodec_flush_buffers(codec_ctx_);
+      decoder_draining_ = false;
+      last_decoded_pts_us_ = -1;
+      last_frame_.reset();
+    }
+
+    av_frame_unref(best_raw_frame_);
+    int64_t best_raw_pts_us = -1;
+    std::shared_ptr<const BgraFrame> converted_frame;
+    bool reached_eof = false;
+
+    while (true) {
+      int recv = avcodec_receive_frame(codec_ctx_, dec_frame_);
+      if (recv == 0) {
+        int64_t raw_pts = dec_frame_->best_effort_timestamp;
+        if (raw_pts == AV_NOPTS_VALUE) raw_pts = dec_frame_->pts;
+        int64_t frame_us = (raw_pts != AV_NOPTS_VALUE)
+                               ? pts_to_us(raw_pts, vs->time_base)
+                               : std::max<int64_t>(0, target_us);
+        last_decoded_pts_us_ = frame_us;
+
+        if (frame_us >= target_us - half_frame_us) {
+          av_frame_unref(best_raw_frame_);
+          auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us);
+          av_frame_unref(dec_frame_);
+          if (bgra) {
+            converted_frame = bgra;
+            last_frame_ = bgra;
+            fallback_frame_ = bgra;
+            if (cache) {
+              cache->put(path_, frame_us / 1000, bgra);
+            }
+          }
+          break;
+        } else {
+          if (!do_seek && frame_us >= target_us - frame_duration_us_ * 2) {
+            auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us);
+            if (bgra) {
+              last_frame_ = bgra;
+              fallback_frame_ = bgra;
+              if (cache) {
+                cache->put(path_, frame_us / 1000, bgra);
+              }
+            }
+          }
+          av_frame_unref(best_raw_frame_);
+          av_frame_move_ref(best_raw_frame_, dec_frame_);
+          best_raw_pts_us = frame_us;
+        }
+        continue;
+      }
+      if (recv == AVERROR_EOF) {
+        decoder_draining_ = true;
+        break;
+      }
+      if (reached_eof) {
+        break;
+      }
+
+      int rd = av_read_frame(fmt_ctx_, pkt_);
+      if (rd < 0) {
+        reached_eof = true;
+        decoder_draining_ = true;
+        avcodec_send_packet(codec_ctx_, nullptr);
+        continue;
+      }
+      if (pkt_->stream_index == video_stream_idx_) {
+        int send_err = avcodec_send_packet(codec_ctx_, pkt_);
+        if (send_err < 0 && hw_device_ctx_) {
+          // Fallback seamlessly to software decoder if HW decode errors mid-stream
+          av_packet_unref(pkt_);
+          av_frame_unref(best_raw_frame_);
+          close_internal();
+          if (open_internal(false)) {
+            vs = fmt_ctx_->streams[video_stream_idx_];
+            int64_t seek_ts =
+                us_to_pts(std::max<int64_t>(0, seek_target_us), vs->time_base);
+            av_seek_frame(fmt_ctx_, video_stream_idx_, seek_ts,
+                          AVSEEK_FLAG_BACKWARD);
+            avcodec_flush_buffers(codec_ctx_);
+            decoder_draining_ = false;
+            last_decoded_pts_us_ = -1;
+            continue;
+          }
+          break;
+        }
+      }
+      av_packet_unref(pkt_);
+    }
+
+    if (!converted_frame && best_raw_frame_->width > 0 &&
+        best_raw_frame_->height > 0) {
+      auto bgra = convert_avframe_to_bgra(best_raw_frame_, best_raw_pts_us);
+      if (bgra) {
+        converted_frame = bgra;
+        last_frame_ = bgra;
+        fallback_frame_ = bgra;
+        if (cache) {
+          cache->put(path_, best_raw_pts_us / 1000, bgra);
+        }
+      }
+    }
+    av_frame_unref(best_raw_frame_);
+    return converted_frame;
+  };
+
+  auto decoded = run_decode_pass(target_us, need_seek);
+  if (!decoded && target_us > 0) {
+    decoded = run_decode_pass(std::max<int64_t>(0, target_us - 1000000), true);
+    if (!decoded && target_us > 1000000) {
+      decoded = run_decode_pass(0, true);
+    }
+  }
+
+  if (decoded) {
+    if (is_forward_step && last_returned_frame_ &&
+        decoded->pts_us < last_returned_frame_->pts_us &&
+        std::abs(last_returned_frame_->pts_us - target_us) <=
+            frame_duration_us_ + 4000) {
+      decoded = last_returned_frame_;
+    }
+    last_req_target_us_ = target_us;
+    last_returned_frame_ = decoded;
+    return decoded;
+  }
+
+  return last_returned_frame_ ? last_returned_frame_ : fallback_frame_;
+}
+
+// ======================= AudioSourceDecoder =======================
+
+AudioSourceDecoder::AudioSourceDecoder(std::string path)
+    : path_(std::move(path)) {
+  open_internal();
+}
+
+AudioSourceDecoder::~AudioSourceDecoder() {
+  std::lock_guard<std::mutex> lock(mu_);
+  close_internal();
+}
+
+void AudioSourceDecoder::close_internal() {
+  if (swr_ctx_) swr_free(&swr_ctx_);
+  if (pkt_) av_packet_free(&pkt_);
+  if (frame_) av_frame_free(&frame_);
+  if (codec_ctx_) avcodec_free_context(&codec_ctx_);
+  if (fmt_ctx_) avformat_close_input(&fmt_ctx_);
+  opened_ = false;
+}
+
+bool AudioSourceDecoder::open_internal() {
+  if (avformat_open_input(&fmt_ctx_, path_.c_str(), nullptr, nullptr) < 0) {
+    return false;
+  }
+  if (avformat_find_stream_info(fmt_ctx_, nullptr) < 0) {
+    return false;
+  }
+  const AVCodec* dec = nullptr;
+  audio_stream_idx_ =
+      av_find_best_stream(fmt_ctx_, AVMEDIA_TYPE_AUDIO, -1, -1, &dec, 0);
+  if (audio_stream_idx_ < 0 || !dec) {
+    return false;
+  }
+  AVStream* as = fmt_ctx_->streams[audio_stream_idx_];
+  if (fmt_ctx_->duration != AV_NOPTS_VALUE && fmt_ctx_->duration > 0) {
+    duration_us_ = av_rescale_q(fmt_ctx_->duration, AV_TIME_BASE_Q,
+                                AVRational{1, 1000000});
+  } else if (as->duration != AV_NOPTS_VALUE && as->duration > 0) {
+    duration_us_ = pts_to_us(as->duration, as->time_base);
+  }
+
+  codec_ctx_ = avcodec_alloc_context3(dec);
+  if (!codec_ctx_) return false;
+  if (avcodec_parameters_to_context(codec_ctx_, as->codecpar) < 0) return false;
+  if (avcodec_open2(codec_ctx_, dec, nullptr) < 0) return false;
+
+  AVChannelLayout out_layout;
+  av_channel_layout_default(&out_layout, 2);
+  AVChannelLayout in_layout = codec_ctx_->ch_layout;
+  if (in_layout.nb_channels <= 0) {
+    av_channel_layout_default(&in_layout, 2);
+  }
+
+  if (swr_alloc_set_opts2(&swr_ctx_, &out_layout, AV_SAMPLE_FMT_FLT, 48000,
+                          &in_layout, codec_ctx_->sample_fmt,
+                          codec_ctx_->sample_rate, 0, nullptr) < 0 ||
+      !swr_ctx_) {
+    return false;
+  }
+  if (swr_init(swr_ctx_) < 0) return false;
+
+  frame_ = av_frame_alloc();
+  pkt_ = av_packet_alloc();
+  if (!frame_ || !pkt_) return false;
+
+  opened_ = true;
+  return true;
+}
+
+void AudioSourceDecoder::seek_and_reset(int64_t target_us) {
+  target_us = clamp_non_negative(target_us);
+  AVStream* as = fmt_ctx_->streams[audio_stream_idx_];
+  // Seek slightly before target to handle codec pre-roll
+  int64_t seek_us = std::max<int64_t>(0, target_us - 50000);
+  int64_t seek_ts = us_to_pts(seek_us, as->time_base);
+  av_seek_frame(fmt_ctx_, audio_stream_idx_, seek_ts, AVSEEK_FLAG_BACKWARD);
+  avcodec_flush_buffers(codec_ctx_);
+  // Drain swresample internal delay
+  swr_init(swr_ctx_);
+  pcm_buffer_.clear();
+  buffer_start_sample_ = -1;
+  eof_reached_ = false;
+}
+
+bool AudioSourceDecoder::decode_more_until_us(int64_t target_end_us,
+                                              int64_t req_start_sample) {
+  const int64_t target_end_sample = (target_end_us * 48000LL) / 1000000LL + 2048;
+  AVStream* as = fmt_ctx_->streams[audio_stream_idx_];
+
+  while (!eof_reached_) {
+    int64_t cur_end_sample =
+        (buffer_start_sample_ >= 0)
+            ? buffer_start_sample_ + static_cast<int64_t>(pcm_buffer_.size() / 2)
+            : -1;
+    if (cur_end_sample >= target_end_sample) {
+      return true;
+    }
+
+    int recv = avcodec_receive_frame(codec_ctx_, frame_);
+    if (recv == 0) {
+      int64_t raw_pts = frame_->best_effort_timestamp != AV_NOPTS_VALUE
+                            ? frame_->best_effort_timestamp
+                            : frame_->pts;
+      int64_t pts_us =
+          (raw_pts != AV_NOPTS_VALUE) ? pts_to_us(raw_pts, as->time_base) : 0;
+      int64_t frame_start_sample =
+          av_rescale_q(pts_us, AVRational{1, 1000000}, AVRational{1, 48000});
+
+      const int out_max_samples =
+          swr_get_out_samples(swr_ctx_, frame_->nb_samples) + 32;
+      std::vector<float> tmp(static_cast<size_t>(out_max_samples) * 2);
+      uint8_t* out_planes[1] = {reinterpret_cast<uint8_t*>(tmp.data())};
+      int converted = swr_convert(
+          swr_ctx_, out_planes, out_max_samples,
+          const_cast<const uint8_t**>(frame_->extended_data),
+          frame_->nb_samples);
+      if (converted > 0) {
+        if (buffer_start_sample_ < 0) {
+          if (frame_start_sample > req_start_sample &&
+              frame_start_sample - req_start_sample <= 4800) {
+            const int64_t pad = frame_start_sample - req_start_sample;
+            buffer_start_sample_ = req_start_sample;
+            pcm_buffer_.assign(static_cast<size_t>(pad) * 2, 0.0f);
+          } else {
+            buffer_start_sample_ = frame_start_sample;
+          }
+        }
+        size_t old_size = pcm_buffer_.size();
+        pcm_buffer_.resize(old_size + static_cast<size_t>(converted) * 2);
+        std::memcpy(pcm_buffer_.data() + old_size, tmp.data(),
+                    static_cast<size_t>(converted) * 2 * sizeof(float));
+      }
+      continue;
+    }
+    if (recv == AVERROR_EOF) {
+      eof_reached_ = true;
+      break;
+    }
+
+    int rd = av_read_frame(fmt_ctx_, pkt_);
+    if (rd < 0) {
+      avcodec_send_packet(codec_ctx_, nullptr);
+      continue;
+    }
+    if (pkt_->stream_index == audio_stream_idx_) {
+      avcodec_send_packet(codec_ctx_, pkt_);
+    }
+    av_packet_unref(pkt_);
+  }
+
+  return !pcm_buffer_.empty();
+}
+
+bool AudioSourceDecoder::read_stereo_f32(int64_t start_us,
+                                         int32_t sample_count,
+                                         double speed,
+                                         float* out_interleaved) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!opened_ || sample_count <= 0 || !out_interleaved) return false;
+  std::fill(out_interleaved, out_interleaved + sample_count * 2, 0.0f);
+
+  speed = std::clamp(speed, 0.1, 16.0);
+  const int64_t src_span_us = static_cast<int64_t>(
+      std::ceil((static_cast<double>(sample_count) / 48000.0) * speed * 1000000.0)) +
+      20000;
+  const int64_t req_start_sample =
+      av_rescale_q(clamp_non_negative(start_us), AVRational{1, 1000000},
+                   AVRational{1, 48000});
+
+  const int64_t buf_frames = static_cast<int64_t>(pcm_buffer_.size() / 2);
+  if (buffer_start_sample_ < 0 || req_start_sample < buffer_start_sample_ ||
+      req_start_sample > buffer_start_sample_ + buf_frames + 48000) {
+    seek_and_reset(start_us);
+  }
+
+  decode_more_until_us(start_us + src_span_us, req_start_sample);
+  if (buffer_start_sample_ < 0 || pcm_buffer_.empty()) {
+    return false;
+  }
+
+  const int64_t avail_frames = static_cast<int64_t>(pcm_buffer_.size() / 2);
+  for (int32_t i = 0; i < sample_count; ++i) {
+    double pos_f = static_cast<double>(req_start_sample) +
+                   static_cast<double>(i) * speed;
+    int64_t idx0 = static_cast<int64_t>(std::floor(pos_f)) - buffer_start_sample_;
+    double frac = pos_f - std::floor(pos_f);
+    if (idx0 >= 0 && idx0 + 1 < avail_frames) {
+      float l0 = pcm_buffer_[static_cast<size_t>(idx0) * 2];
+      float r0 = pcm_buffer_[static_cast<size_t>(idx0) * 2 + 1];
+      float l1 = pcm_buffer_[static_cast<size_t>(idx0 + 1) * 2];
+      float r1 = pcm_buffer_[static_cast<size_t>(idx0 + 1) * 2 + 1];
+      out_interleaved[i * 2] = static_cast<float>(l0 + (l1 - l0) * frac);
+      out_interleaved[i * 2 + 1] = static_cast<float>(r0 + (r1 - r0) * frac);
+    } else if (idx0 >= 0 && idx0 < avail_frames) {
+      out_interleaved[i * 2] = pcm_buffer_[static_cast<size_t>(idx0) * 2];
+      out_interleaved[i * 2 + 1] = pcm_buffer_[static_cast<size_t>(idx0) * 2 + 1];
+    }
+  }
+
+  // Keep up to 1 second behind current read position to avoid runaway memory growth
+  const int64_t keep_from = std::max<int64_t>(buffer_start_sample_, req_start_sample - 48000);
+  const int64_t trim_frames = keep_from - buffer_start_sample_;
+  if (trim_frames > 48000 && trim_frames < avail_frames) {
+    pcm_buffer_.erase(pcm_buffer_.begin(),
+                      pcm_buffer_.begin() + trim_frames * 2);
+    buffer_start_sample_ += trim_frames;
+  }
+
+  return true;
+}
+
+// ======================= MediaDecoderPool =======================
+
+std::shared_ptr<VideoSourceDecoder> MediaDecoderPool::get_video(
+    const std::string& path,
+    bool is_image,
+    const std::string& clip_id) {
+  if (path.empty()) return nullptr;
+  {
+    std::lock_guard<std::mutex> lock(video_mu_);
+    auto& slots = video_slots_[path];
+    if (clip_id.empty()) {
+      if (!slots.empty()) {
+        slots.front().last_used = ++use_counter_;
+        return slots.front().decoder;
+      }
+    } else {
+      for (auto& s : slots) {
+        if (s.clip_id == clip_id) {
+          s.last_used = ++use_counter_;
+          return s.decoder;
+        }
+      }
+      for (auto& s : slots) {
+        if (s.clip_id.empty()) {
+          s.clip_id = clip_id;
+          s.last_used = ++use_counter_;
+          return s.decoder;
+        }
+      }
+      if (slots.size() >= kMaxDecodersPerPath) {
+        auto oldest = std::min_element(
+            slots.begin(), slots.end(),
+            [](const VideoSlot& a, const VideoSlot& b) {
+              return a.last_used < b.last_used;
+            });
+        oldest->clip_id = clip_id;
+        oldest->last_used = ++use_counter_;
+        return oldest->decoder;
+      }
+    }
+  }
+
+  auto dec =
+      std::make_shared<VideoSourceDecoder>(path, is_image, enable_hw_accel_);
+  if (!dec->is_open()) return nullptr;
+
+  std::lock_guard<std::mutex> lock(video_mu_);
+  auto& slots = video_slots_[path];
+  if (!clip_id.empty()) {
+    for (auto& s : slots) {
+      if (s.clip_id == clip_id) {
+        s.last_used = ++use_counter_;
+        return s.decoder;
+      }
+    }
+    for (auto& s : slots) {
+      if (s.clip_id.empty()) {
+        s.clip_id = clip_id;
+        s.last_used = ++use_counter_;
+        return s.decoder;
+      }
+    }
+  }
+  slots.push_back(VideoSlot{clip_id, dec, ++use_counter_});
+  return dec;
+}
+
+std::shared_ptr<AudioSourceDecoder> MediaDecoderPool::get_audio(
+    const std::string& path,
+    const std::string& clip_id) {
+  if (path.empty()) return nullptr;
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    auto& slots = audio_slots_[path];
+    if (clip_id.empty()) {
+      if (!slots.empty()) {
+        slots.front().last_used = ++use_counter_;
+        return slots.front().decoder;
+      }
+    } else {
+      for (auto& s : slots) {
+        if (s.clip_id == clip_id) {
+          s.last_used = ++use_counter_;
+          return s.decoder;
+        }
+      }
+      for (auto& s : slots) {
+        if (s.clip_id.empty()) {
+          s.clip_id = clip_id;
+          s.last_used = ++use_counter_;
+          return s.decoder;
+        }
+      }
+      if (slots.size() >= kMaxDecodersPerPath) {
+        auto oldest = std::min_element(
+            slots.begin(), slots.end(),
+            [](const AudioSlot& a, const AudioSlot& b) {
+              return a.last_used < b.last_used;
+            });
+        oldest->clip_id = clip_id;
+        oldest->last_used = ++use_counter_;
+        return oldest->decoder;
+      }
+    }
+  }
+
+  auto dec = std::make_shared<AudioSourceDecoder>(path);
+  if (!dec->is_open()) return nullptr;
+
+  std::lock_guard<std::mutex> lock(audio_mu_);
+  auto& slots = audio_slots_[path];
+  if (!clip_id.empty()) {
+    for (auto& s : slots) {
+      if (s.clip_id == clip_id) {
+        s.last_used = ++use_counter_;
+        return s.decoder;
+      }
+    }
+    for (auto& s : slots) {
+      if (s.clip_id.empty()) {
+        s.clip_id = clip_id;
+        s.last_used = ++use_counter_;
+        return s.decoder;
+      }
+    }
+  }
+  slots.push_back(AudioSlot{clip_id, dec, ++use_counter_});
+  return dec;
+}
+
+void MediaDecoderPool::sync_active_clips(
+    const std::vector<std::string>& active_clip_ids) {
+  auto is_active = [&](const std::string& id) {
+    if (id.empty()) return false;
+    return std::find(active_clip_ids.begin(), active_clip_ids.end(), id) !=
+           active_clip_ids.end();
+  };
+  {
+    std::lock_guard<std::mutex> lock(video_mu_);
+    for (auto& kv : video_slots_) {
+      for (auto& s : kv.second) {
+        if (!s.clip_id.empty() && !is_active(s.clip_id)) {
+          s.clip_id.clear();
+        }
+      }
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    for (auto& kv : audio_slots_) {
+      for (auto& s : kv.second) {
+        if (!s.clip_id.empty() && !is_active(s.clip_id)) {
+          s.clip_id.clear();
+        }
+      }
+    }
+  }
+}
+
+bool MediaDecoderPool::any_hw_active() {
+  std::lock_guard<std::mutex> lock(video_mu_);
+  for (const auto& kv : video_slots_) {
+    for (const auto& s : kv.second) {
+      if (s.decoder && s.decoder->hw_active()) return true;
+    }
+  }
+  return false;
+}
+
+void MediaDecoderPool::clear() {
+  {
+    std::lock_guard<std::mutex> lock(video_mu_);
+    video_slots_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    audio_slots_.clear();
+  }
+}
+
+}  // namespace vexumi
