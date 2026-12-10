@@ -37,6 +37,16 @@ enum class KeyframeInterpolation {
   EaseIn = 2,
   EaseOut = 3,
   EaseInOut = 4,
+  Bezier = 5,
+};
+
+// Bezier handle (see KeyframeTangent in lib/domain/models/effects.dart):
+// x is a fraction [0, 1] of the adjacent segment duration (clamped on
+// evaluation), y an absolute value offset in parameter units.
+struct KeyframeTangent {
+  bool present = false;
+  double x = 0.0;
+  double y = 0.0;
 };
 
 struct KeyframePoint {
@@ -44,16 +54,34 @@ struct KeyframePoint {
   int64_t offset_us = 0;
   double value = 0.0;
   KeyframeInterpolation interpolation = KeyframeInterpolation::Linear;
+  KeyframeTangent out_tangent;  // used when interpolation == Bezier
+  KeyframeTangent in_tangent;   // used when the previous key is Bezier
 };
+
+// Curve math mirrored bit-for-bit from KeyframeCurveMath (Dart). Keep the
+// operation order identical; test/fixtures/keyframe_curves_v1.json checks it.
+namespace keyframe_curve {
+double solve_bezier_param(double t, double x1, double x2);
+double bezier_value(double p0, double p1, double p2, double p3, double s);
+double evaluate_bezier_segment(double v0, const KeyframeTangent& out,
+                               double v1, const KeyframeTangent& in,
+                               double t);
+}  // namespace keyframe_curve
 
 struct KeyframeTrack {
   bool enabled = true;
-  std::vector<KeyframePoint> keyframes;
+  std::vector<KeyframePoint> keyframes;  // strictly increasing offset_us
 
   bool is_active() const { return enabled && !keyframes.empty(); }
 
   double evaluate_at(int64_t local_us, double fallback_value) const;
 };
+
+// Render limits, shared with ClipTransform.clampRendered (Dart).
+constexpr double kMinRenderScale = 0.01;
+constexpr double kMaxRenderScale = 20.0;
+constexpr double kMinRenderOpacity = 0.0;
+constexpr double kMaxRenderOpacity = 1.0;
 
 struct ClipTransform {
   double pos_x = 0.0;      // Normalized canvas offset [-1.0 .. 1.0], 0 = center

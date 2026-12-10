@@ -7,7 +7,11 @@ enum KeyframeInterpolation {
   linear,
   easeIn,
   easeOut,
-  easeInOut;
+  easeInOut,
+
+  /// Cubic Bezier segment shaped by the left key's [KeyframePoint.outTangent]
+  /// and the right key's [KeyframePoint.inTangent].
+  bezier;
 
   String get wireName => switch (this) {
         KeyframeInterpolation.hold => 'hold',
@@ -15,6 +19,7 @@ enum KeyframeInterpolation {
         KeyframeInterpolation.easeIn => 'ease_in',
         KeyframeInterpolation.easeOut => 'ease_out',
         KeyframeInterpolation.easeInOut => 'ease_in_out',
+        KeyframeInterpolation.bezier => 'bezier',
       };
 
   static KeyframeInterpolation fromWire(String? raw) => switch (raw) {
@@ -22,8 +27,161 @@ enum KeyframeInterpolation {
         'ease_in' || 'easeIn' => KeyframeInterpolation.easeIn,
         'ease_out' || 'easeOut' => KeyframeInterpolation.easeOut,
         'ease_in_out' || 'easeInOut' => KeyframeInterpolation.easeInOut,
+        'bezier' => KeyframeInterpolation.bezier,
         _ => KeyframeInterpolation.linear,
       };
+}
+
+/// Editor-only handle behaviour; the evaluators (Dart and C++) ignore it.
+enum KeyframeTangentMode {
+  auto,
+  aligned,
+  free;
+
+  String get wireName => name;
+
+  static KeyframeTangentMode? fromWire(Object? raw) => switch (raw) {
+        'auto' => KeyframeTangentMode.auto,
+        'aligned' => KeyframeTangentMode.aligned,
+        'free' => KeyframeTangentMode.free,
+        _ => null,
+      };
+}
+
+/// Bezier handle of a keyframe.
+///
+/// [x] is a fraction (clamped to `[0, 1]` on evaluation) of the adjacent
+/// segment's duration: the following segment for an out-tangent, the
+/// preceding one (measured back from the key) for an in-tangent. Keeping time
+/// relative keeps the curve a function of time and makes speed changes
+/// shape-preserving. [y] is an absolute value offset in parameter units.
+@immutable
+class KeyframeTangent {
+  const KeyframeTangent(this.x, this.y);
+
+  final double x;
+  final double y;
+
+  Map<String, dynamic> toJson() => {'x': x, 'y': y};
+
+  /// Returns `null` unless [raw] is an object with finite numeric `x` and `y`.
+  static KeyframeTangent? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final x = raw['x'];
+    final y = raw['y'];
+    if (x is! num || y is! num) return null;
+    final dx = x.toDouble();
+    final dy = y.toDouble();
+    if (!dx.isFinite || !dy.isFinite) return null;
+    return KeyframeTangent(dx, dy);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is KeyframeTangent &&
+          (other.x - x).abs() < 1e-9 &&
+          (other.y - y).abs() < 1e-9);
+
+  @override
+  int get hashCode => Object.hash((x * 1000000).round(), (y * 1000000).round());
+}
+
+/// Curve math shared bit-for-bit with the C++ engine
+/// (`native/vexumi_engine/src/core/timeline_model.cpp`). Any change here must
+/// be mirrored there in the same operation order; the golden fixture
+/// `test/fixtures/keyframe_curves_v1.json` checks parity.
+abstract final class KeyframeCurveMath {
+  static const double oneThird = 1.0 / 3.0;
+
+  /// Solves `x(s) = t` for the time component of a cubic Bezier with
+  /// control x values `0, x1, x2, 1` (`x1, x2` in `[0, 1]`, so `x(s)` is
+  /// monotone). Newton (at most 8 iterations), then bisection (60 halvings)
+  /// when Newton is too flat, leaves `[0, 1]` or does not converge.
+  static double solveBezierParam(double t, double x1, double x2) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    final cx = 3.0 * x1;
+    final bx = 3.0 * (x2 - x1) - cx;
+    final ax = 1.0 - cx - bx;
+    var s = t;
+    for (var i = 0; i < 8; i++) {
+      final err = ((ax * s + bx) * s + cx) * s - t;
+      if (err == 0.0) return s;
+      final d = (3.0 * ax * s + 2.0 * bx) * s + cx;
+      if (d.abs() < 1e-6) break;
+      final next = s - err / d;
+      if (next < 0.0 || next > 1.0) break;
+      if ((next - s).abs() < 1e-12) return next;
+      s = next;
+    }
+    var lo = 0.0;
+    var hi = 1.0;
+    for (var i = 0; i < 60; i++) {
+      final mid = 0.5 * (lo + hi);
+      final x = ((ax * mid + bx) * mid + cx) * mid;
+      if (x < t) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    return 0.5 * (lo + hi);
+  }
+
+  /// Cubic Bernstein polynomial with control values `p0..p3` at [s].
+  static double bezierValue(
+      double p0, double p1, double p2, double p3, double s) {
+    final mt = 1.0 - s;
+    return mt * mt * mt * p0 +
+        3.0 * mt * mt * s * p1 +
+        3.0 * mt * s * s * p2 +
+        s * s * s * p3;
+  }
+
+  /// Value of the Bezier segment `k0 -> k1` at normalized time [t].
+  /// A missing handle is the linear-equivalent handle (`x = 1/3`, `y = ±Δv/3`).
+  static double evaluateBezierSegment(
+    double v0,
+    KeyframeTangent? out,
+    double v1,
+    KeyframeTangent? inTangent,
+    double t,
+  ) {
+    final dv = v1 - v0;
+    final x1 = out == null ? oneThird : out.x.clamp(0.0, 1.0).toDouble();
+    final y1 = v0 + (out == null ? dv / 3.0 : out.y);
+    final inX =
+        inTangent == null ? oneThird : inTangent.x.clamp(0.0, 1.0).toDouble();
+    final y2 = v1 + (inTangent == null ? -dv / 3.0 : inTangent.y);
+    final s = (x1 == oneThird && inX == oneThird)
+        ? t
+        : solveBezierParam(t, x1, 1.0 - inX);
+    return bezierValue(v0, y1, y2, v1, s);
+  }
+
+  /// Exact Bezier handles reproducing a preset segment `v0 -> v1`: every
+  /// preset is a cubic with time handles at 1/3 and 2/3. Returns `null` for
+  /// [KeyframeInterpolation.hold] and [KeyframeInterpolation.bezier].
+  static ({KeyframeTangent out, KeyframeTangent inTangent})? presetAsBezier(
+    KeyframeInterpolation interpolation,
+    double v0,
+    double v1,
+  ) {
+    final dv = v1 - v0;
+    final (double p1, double p2)? fractions = switch (interpolation) {
+      KeyframeInterpolation.linear => (oneThird, 2.0 / 3.0),
+      KeyframeInterpolation.easeIn => (0.0, oneThird),
+      KeyframeInterpolation.easeOut => (2.0 / 3.0, 1.0),
+      KeyframeInterpolation.easeInOut => (0.0, 1.0),
+      KeyframeInterpolation.hold || KeyframeInterpolation.bezier => null,
+    };
+    if (fractions == null) return null;
+    return (
+      out: KeyframeTangent(oneThird, fractions.$1 * dv),
+      inTangent: KeyframeTangent(oneThird, (fractions.$2 - 1.0) * dv),
+    );
+  }
 }
 
 enum TransformParam {
@@ -43,32 +201,58 @@ class KeyframePoint {
     required this.offsetUs,
     required this.value,
     this.interpolation = KeyframeInterpolation.linear,
+    this.outTangent,
+    this.inTangent,
+    this.tangentMode,
   });
 
   final String id;
   final int offsetUs;
   final double value;
+
+  /// Interpolation of the segment that starts at this key.
   final KeyframeInterpolation interpolation;
+
+  /// Handle into the following segment; used when [interpolation] is bezier.
+  final KeyframeTangent? outTangent;
+
+  /// Handle into the preceding segment; used when the previous key's
+  /// interpolation is bezier.
+  final KeyframeTangent? inTangent;
+
+  /// Editor-only handle behaviour; `null` when never set.
+  final KeyframeTangentMode? tangentMode;
 
   KeyframePoint copyWith({
     String? id,
     int? offsetUs,
     double? value,
     KeyframeInterpolation? interpolation,
+    KeyframeTangent? outTangent,
+    KeyframeTangent? inTangent,
+    KeyframeTangentMode? tangentMode,
+    bool clearTangents = false,
   }) {
     return KeyframePoint(
       id: id ?? this.id,
       offsetUs: offsetUs ?? this.offsetUs,
       value: value ?? this.value,
       interpolation: interpolation ?? this.interpolation,
+      outTangent: outTangent ?? (clearTangents ? null : this.outTangent),
+      inTangent: inTangent ?? (clearTangents ? null : this.inTangent),
+      tangentMode: tangentMode ?? (clearTangents ? null : this.tangentMode),
     );
   }
 
+  /// Keys without Bezier data serialize exactly as before stage 9.6.
   Map<String, dynamic> toJson() => {
         'id': id,
         'offsetUs': offsetUs,
         'value': value,
         'interpolation': interpolation.wireName,
+        if (outTangent != null) 'outTangent': outTangent!.toJson(),
+        if (inTangent != null) 'inTangent': inTangent!.toJson(),
+        if (tangentMode != null) 'tangentMode': tangentMode!.wireName,
       };
 
   factory KeyframePoint.fromJson(Map<String, dynamic> json) {
@@ -81,6 +265,9 @@ class KeyframePoint {
       interpolation: KeyframeInterpolation.fromWire(
         json['interpolation'] as String?,
       ),
+      outTangent: KeyframeTangent.tryParse(json['outTangent']),
+      inTangent: KeyframeTangent.tryParse(json['inTangent']),
+      tangentMode: KeyframeTangentMode.fromWire(json['tangentMode']),
     );
   }
 
@@ -91,7 +278,10 @@ class KeyframePoint {
           other.id == id &&
           other.offsetUs == offsetUs &&
           (other.value - value).abs() < 1e-9 &&
-          other.interpolation == interpolation);
+          other.interpolation == interpolation &&
+          other.outTangent == outTangent &&
+          other.inTangent == inTangent &&
+          other.tangentMode == tangentMode);
 
   @override
   int get hashCode => Object.hash(
@@ -99,6 +289,9 @@ class KeyframePoint {
         offsetUs,
         (value * 1000000).round(),
         interpolation,
+        outTangent,
+        inTangent,
+        tangentMode,
       );
 }
 
@@ -160,27 +353,43 @@ class KeyframeTrack {
       return keyframes.last.value;
     }
 
-    for (var i = 0; i < keyframes.length - 1; i++) {
-      final k0 = keyframes[i];
-      final k1 = keyframes[i + 1];
-      if (localOffsetUs >= k0.offsetUs && localOffsetUs < k1.offsetUs) {
-        if (k0.interpolation == KeyframeInterpolation.hold) {
-          return k0.value;
-        }
-        final span = k1.offsetUs - k0.offsetUs;
-        if (span <= 0) return k1.value;
-        final t = ((localOffsetUs - k0.offsetUs) / span).clamp(0.0, 1.0);
-        final u = switch (k0.interpolation) {
-          KeyframeInterpolation.hold => 0.0,
-          KeyframeInterpolation.linear => t,
-          KeyframeInterpolation.easeIn => t * t,
-          KeyframeInterpolation.easeOut => 1.0 - (1.0 - t) * (1.0 - t),
-          KeyframeInterpolation.easeInOut => t * t * (3.0 - 2.0 * t),
-        };
-        return k0.value + (k1.value - k0.value) * u;
+    // Offsets are strictly increasing (see [KeyframeTrack.normalized]), so
+    // the segment with k0.offsetUs <= t < k1.offsetUs is found by bisection.
+    var lo = 0;
+    var hi = keyframes.length - 1;
+    while (hi - lo > 1) {
+      final mid = (lo + hi) >> 1;
+      if (keyframes[mid].offsetUs <= localOffsetUs) {
+        lo = mid;
+      } else {
+        hi = mid;
       }
     }
-    return keyframes.last.value;
+    final k0 = keyframes[lo];
+    final k1 = keyframes[hi];
+    if (k0.interpolation == KeyframeInterpolation.hold) {
+      return k0.value;
+    }
+    final span = k1.offsetUs - k0.offsetUs;
+    if (span <= 0) return k1.value;
+    final t = ((localOffsetUs - k0.offsetUs) / span).clamp(0.0, 1.0);
+    if (k0.interpolation == KeyframeInterpolation.bezier) {
+      return KeyframeCurveMath.evaluateBezierSegment(
+        k0.value,
+        k0.outTangent,
+        k1.value,
+        k1.inTangent,
+        t,
+      );
+    }
+    final u = switch (k0.interpolation) {
+      KeyframeInterpolation.hold || KeyframeInterpolation.bezier => 0.0,
+      KeyframeInterpolation.linear => t,
+      KeyframeInterpolation.easeIn => t * t,
+      KeyframeInterpolation.easeOut => 1.0 - (1.0 - t) * (1.0 - t),
+      KeyframeInterpolation.easeInOut => t * t * (3.0 - 2.0 * t),
+    };
+    return k0.value + (k1.value - k0.value) * u;
   }
 
   KeyframePoint? keyframeAt(int localOffsetUs, {int toleranceUs = 500}) {
@@ -480,22 +689,50 @@ class ClipTransform {
         TransformParam.opacity => opacityTrack,
       };
 
+  /// Render limits applied by the C++ engine (`ClipTransform::evaluate_at`).
+  /// Position and rotation are unbounded.
+  static const double minRenderScale = 0.01;
+  static const double maxRenderScale = 20.0;
+  static const double minRenderOpacity = 0.0;
+  static const double maxRenderOpacity = 1.0;
+
+  /// Clamps [value] of [param] to the range the engine renders.
+  static double clampRendered(TransformParam param, double value) =>
+      switch (param) {
+        TransformParam.scale ||
+        TransformParam.scaleX ||
+        TransformParam.scaleY =>
+          value.clamp(minRenderScale, maxRenderScale),
+        TransformParam.opacity =>
+          value.clamp(minRenderOpacity, maxRenderOpacity),
+        TransformParam.posX ||
+        TransformParam.posY ||
+        TransformParam.rotationDeg =>
+          value,
+      };
+
+  /// Rendered value of [param] (curve value clamped like the engine).
+  /// The raw, unclamped curve is `trackFor(param).evaluateAt(...)`.
   double evaluateParamAt(TransformParam param, int localOffsetUs) {
-    return trackFor(param).evaluateAt(
-      localOffsetUs,
-      fallbackValue: baseValueFor(param),
+    return clampRendered(
+      param,
+      trackFor(param).evaluateAt(
+        localOffsetUs,
+        fallbackValue: baseValueFor(param),
+      ),
     );
   }
 
+  /// Rendered transform at [localOffsetUs]; identical to the engine's
+  /// `ClipTransform::evaluate_at` (same curves, same clamps).
   ClipTransform evaluateAt(int localOffsetUs) {
     return copyWith(
-      posX: posXTrack.evaluateAt(localOffsetUs, fallbackValue: posX),
-      posY: posYTrack.evaluateAt(localOffsetUs, fallbackValue: posY),
-      scaleX: scaleXTrack.evaluateAt(localOffsetUs, fallbackValue: scaleX),
-      scaleY: scaleYTrack.evaluateAt(localOffsetUs, fallbackValue: scaleY),
-      rotationDeg:
-          rotationTrack.evaluateAt(localOffsetUs, fallbackValue: rotationDeg),
-      opacity: opacityTrack.evaluateAt(localOffsetUs, fallbackValue: opacity),
+      posX: evaluateParamAt(TransformParam.posX, localOffsetUs),
+      posY: evaluateParamAt(TransformParam.posY, localOffsetUs),
+      scaleX: evaluateParamAt(TransformParam.scaleX, localOffsetUs),
+      scaleY: evaluateParamAt(TransformParam.scaleY, localOffsetUs),
+      rotationDeg: evaluateParamAt(TransformParam.rotationDeg, localOffsetUs),
+      opacity: evaluateParamAt(TransformParam.opacity, localOffsetUs),
     );
   }
 
