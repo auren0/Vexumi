@@ -99,6 +99,7 @@ add_custom_command(TARGET vexumi_engine POST_BUILD
 # Standalone C++ test suite
 add_executable(vexumi_engine_tests
   tests/engine_tests.cpp
+  tests/keyframe_curve_tests.cpp
   src/core/audio_mixer.cpp
   src/core/media_decoder.cpp
   src/core/timeline_model.cpp
@@ -110,7 +111,8 @@ target_include_directories(vexumi_engine_tests PRIVATE
   "${VEXUMI_THIRD_PARTY_DIR}"
   "${FFMPEG_ROOT}/include"
 )
-target_compile_definitions(vexumi_engine_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(vexumi_engine_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+  VEXUMI_KEYFRAME_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../test/fixtures/keyframe_curves_v1.json")
 if(MSVC)
   target_compile_options(vexumi_engine_tests PRIVATE /W3 /EHsc /utf-8)
 endif()

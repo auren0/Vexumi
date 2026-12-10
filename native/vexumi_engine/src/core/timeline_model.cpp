@@ -39,7 +39,30 @@ KeyframeInterpolation parse_keyframe_interpolation(const std::string& s) {
   if (s == "ease_in_out" || s == "easeInOut") {
     return KeyframeInterpolation::EaseInOut;
   }
+  if (s == "bezier") return KeyframeInterpolation::Bezier;
   return KeyframeInterpolation::Linear;
+}
+
+// Mirrors KeyframeTangent.tryParse: an object with finite numeric x and y,
+// otherwise absent. Never throws on malformed input.
+KeyframeTangent parse_keyframe_tangent(const nlohmann::json& jk,
+                                       const char* key) {
+  KeyframeTangent tangent;
+  const auto it = jk.find(key);
+  if (it == jk.end() || !it->is_object()) return tangent;
+  const auto x = it->find("x");
+  const auto y = it->find("y");
+  if (x == it->end() || y == it->end() || !x->is_number() ||
+      !y->is_number()) {
+    return tangent;
+  }
+  const double dx = x->get<double>();
+  const double dy = y->get<double>();
+  if (!std::isfinite(dx) || !std::isfinite(dy)) return tangent;
+  tangent.present = true;
+  tangent.x = dx;
+  tangent.y = dy;
+  return tangent;
 }
 
 KeyframeTrack parse_keyframe_track(const nlohmann::json& j_track) {
@@ -55,6 +78,8 @@ KeyframeTrack parse_keyframe_track(const nlohmann::json& j_track) {
       pt.value = jk.value("value", 0.0);
       pt.interpolation = parse_keyframe_interpolation(
           jk.value("interpolation", "linear"));
+      pt.out_tangent = parse_keyframe_tangent(jk, "outTangent");
+      pt.in_tangent = parse_keyframe_tangent(jk, "inTangent");
       track.keyframes.push_back(std::move(pt));
     }
     std::stable_sort(
@@ -79,6 +104,65 @@ KeyframeTrack parse_keyframe_track(const nlohmann::json& j_track) {
 
 }  // namespace
 
+namespace keyframe_curve {
+
+namespace {
+constexpr double kOneThird = 1.0 / 3.0;
+}  // namespace
+
+double solve_bezier_param(double t, double x1, double x2) {
+  if (t <= 0.0) return 0.0;
+  if (t >= 1.0) return 1.0;
+  const double cx = 3.0 * x1;
+  const double bx = 3.0 * (x2 - x1) - cx;
+  const double ax = 1.0 - cx - bx;
+  double s = t;
+  for (int i = 0; i < 8; ++i) {
+    const double err = ((ax * s + bx) * s + cx) * s - t;
+    if (err == 0.0) return s;
+    const double d = (3.0 * ax * s + 2.0 * bx) * s + cx;
+    if (std::fabs(d) < 1e-6) break;
+    const double next = s - err / d;
+    if (next < 0.0 || next > 1.0) break;
+    if (std::fabs(next - s) < 1e-12) return next;
+    s = next;
+  }
+  double lo = 0.0;
+  double hi = 1.0;
+  for (int i = 0; i < 60; ++i) {
+    const double mid = 0.5 * (lo + hi);
+    const double x = ((ax * mid + bx) * mid + cx) * mid;
+    if (x < t) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return 0.5 * (lo + hi);
+}
+
+double bezier_value(double p0, double p1, double p2, double p3, double s) {
+  const double mt = 1.0 - s;
+  return mt * mt * mt * p0 + 3.0 * mt * mt * s * p1 + 3.0 * mt * s * s * p2 +
+         s * s * s * p3;
+}
+
+double evaluate_bezier_segment(double v0, const KeyframeTangent& out,
+                               double v1, const KeyframeTangent& in,
+                               double t) {
+  const double dv = v1 - v0;
+  const double x1 = out.present ? std::clamp(out.x, 0.0, 1.0) : kOneThird;
+  const double y1 = v0 + (out.present ? out.y : dv / 3.0);
+  const double in_x = in.present ? std::clamp(in.x, 0.0, 1.0) : kOneThird;
+  const double y2 = v1 + (in.present ? in.y : -dv / 3.0);
+  const double s = (x1 == kOneThird && in_x == kOneThird)
+                       ? t
+                       : solve_bezier_param(t, x1, 1.0 - in_x);
+  return bezier_value(v0, y1, y2, v1, s);
+}
+
+}  // namespace keyframe_curve
+
 double KeyframeTrack::evaluate_at(int64_t local_us,
                                   double fallback_value) const {
   if (!enabled || keyframes.empty()) return fallback_value;
@@ -86,51 +170,65 @@ double KeyframeTrack::evaluate_at(int64_t local_us,
   if (local_us <= keyframes.front().offset_us) return keyframes.front().value;
   if (local_us >= keyframes.back().offset_us) return keyframes.back().value;
 
-  for (size_t i = 0; i + 1 < keyframes.size(); ++i) {
-    const auto& k0 = keyframes[i];
-    const auto& k1 = keyframes[i + 1];
-    if (local_us >= k0.offset_us && local_us < k1.offset_us) {
-      if (k0.interpolation == KeyframeInterpolation::Hold) {
-        return k0.value;
-      }
-      const int64_t span = k1.offset_us - k0.offset_us;
-      if (span <= 0) return k1.value;
-      const double t = std::clamp(
-          static_cast<double>(local_us - k0.offset_us) /
-              static_cast<double>(span),
-          0.0, 1.0);
-      double u = t;
-      switch (k0.interpolation) {
-        case KeyframeInterpolation::Hold:
-          u = 0.0;
-          break;
-        case KeyframeInterpolation::Linear:
-          u = t;
-          break;
-        case KeyframeInterpolation::EaseIn:
-          u = t * t;
-          break;
-        case KeyframeInterpolation::EaseOut:
-          u = 1.0 - (1.0 - t) * (1.0 - t);
-          break;
-        case KeyframeInterpolation::EaseInOut:
-          u = t * t * (3.0 - 2.0 * t);
-          break;
-      }
-      return k0.value + (k1.value - k0.value) * u;
+  // Offsets are strictly increasing (sorted + deduplicated on parse), so the
+  // segment with k0.offset_us <= t < k1.offset_us is found by bisection.
+  size_t lo = 0;
+  size_t hi = keyframes.size() - 1;
+  while (hi - lo > 1) {
+    const size_t mid = (lo + hi) / 2;
+    if (keyframes[mid].offset_us <= local_us) {
+      lo = mid;
+    } else {
+      hi = mid;
     }
   }
-  return keyframes.back().value;
+  const auto& k0 = keyframes[lo];
+  const auto& k1 = keyframes[hi];
+  if (k0.interpolation == KeyframeInterpolation::Hold) {
+    return k0.value;
+  }
+  const int64_t span = k1.offset_us - k0.offset_us;
+  if (span <= 0) return k1.value;
+  const double t = std::clamp(
+      static_cast<double>(local_us - k0.offset_us) / static_cast<double>(span),
+      0.0, 1.0);
+  if (k0.interpolation == KeyframeInterpolation::Bezier) {
+    return keyframe_curve::evaluate_bezier_segment(
+        k0.value, k0.out_tangent, k1.value, k1.in_tangent, t);
+  }
+  double u = t;
+  switch (k0.interpolation) {
+    case KeyframeInterpolation::Hold:
+    case KeyframeInterpolation::Bezier:
+      u = 0.0;
+      break;
+    case KeyframeInterpolation::Linear:
+      u = t;
+      break;
+    case KeyframeInterpolation::EaseIn:
+      u = t * t;
+      break;
+    case KeyframeInterpolation::EaseOut:
+      u = 1.0 - (1.0 - t) * (1.0 - t);
+      break;
+    case KeyframeInterpolation::EaseInOut:
+      u = t * t * (3.0 - 2.0 * t);
+      break;
+  }
+  return k0.value + (k1.value - k0.value) * u;
 }
 
 ClipTransform ClipTransform::evaluate_at(int64_t local_us) const {
   ClipTransform out;
   out.pos_x = pos_x_track.evaluate_at(local_us, pos_x);
   out.pos_y = pos_y_track.evaluate_at(local_us, pos_y);
-  out.scale_x = std::clamp(scale_x_track.evaluate_at(local_us, scale_x), 0.01, 20.0);
-  out.scale_y = std::clamp(scale_y_track.evaluate_at(local_us, scale_y), 0.01, 20.0);
+  out.scale_x = std::clamp(scale_x_track.evaluate_at(local_us, scale_x),
+                           kMinRenderScale, kMaxRenderScale);
+  out.scale_y = std::clamp(scale_y_track.evaluate_at(local_us, scale_y),
+                           kMinRenderScale, kMaxRenderScale);
   out.rotation_deg = rotation_track.evaluate_at(local_us, rotation_deg);
-  out.opacity = std::clamp(opacity_track.evaluate_at(local_us, opacity), 0.0, 1.0);
+  out.opacity = std::clamp(opacity_track.evaluate_at(local_us, opacity),
+                           kMinRenderOpacity, kMaxRenderOpacity);
   return out;
 }
 

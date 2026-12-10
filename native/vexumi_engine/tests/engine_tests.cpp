@@ -2,6 +2,7 @@
 
 #include "core/audio_mixer.hpp"
 #include "core/timeline_model.hpp"
+#include "keyframe_curve_tests.hpp"
 
 #include <algorithm>
 #include <array>
@@ -467,6 +468,7 @@ int check_vertical_exports(VexEngine* engine, nlohmann::json timeline,
 
 int main() {
   namespace fs = std::filesystem;
+  if (run_keyframe_curve_tests() != 0) return 1;
   const fs::path tmp_dir = fs::temp_directory_path() / "vexumi_tests";
   fs::create_directories(tmp_dir);
   const std::string src_mp4 = (tmp_dir / "input_fixture.mp4").string();

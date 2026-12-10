@@ -1093,6 +1093,7 @@ class _KeyframedSliderRow extends StatelessWidget {
         KeyframeInterpolation.easeIn => 'Ease In',
         KeyframeInterpolation.easeOut => 'Ease Out',
         KeyframeInterpolation.easeInOut => 'Ease In/Out',
+        KeyframeInterpolation.bezier => 'Bezier',
       };
 
   @override
@@ -1248,7 +1249,10 @@ class _KeyframedSliderRow extends StatelessWidget {
                     spacing: 3,
                     runSpacing: 2,
                     children: [
-                      for (final interp in KeyframeInterpolation.values)
+                      // Bezier is chosen in the graph editor (stage 9.6.2+),
+                      // where presets are converted to exact handles.
+                      for (final interp in KeyframeInterpolation.values.where(
+                          (i) => i != KeyframeInterpolation.bezier))
                         InkWell(
                           borderRadius: BorderRadius.circular(4),
                           onTap: () => onSelectInterpolation(interp),
