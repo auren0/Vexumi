@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
@@ -2648,16 +2649,29 @@ class ProjectNotifier extends Notifier<ProjectState> {
     final toleranceUs = keyframeMatchToleranceUs;
     final existing = track.keyframeAt(localUs, toleranceUs: toleranceUs);
     final prev = track.previousKeyframeBefore(localUs, toleranceUs: toleranceUs);
-    final point = KeyframePoint(
-      id: existing?.id ?? _newId(),
-      offsetUs: existing?.offsetUs ?? localUs,
-      value: value,
-      interpolation: existing?.interpolation ??
-          prev?.interpolation ??
-          KeyframeInterpolation.linear,
-    );
-    final nextTrack =
-        track.upsertKeyframe(point, dedupToleranceUs: toleranceUs);
+    final KeyframeTrack nextTrack;
+    if (existing != null) {
+      // Keeps the key's handles and tangent mode.
+      nextTrack = track
+          .upsertKeyframe(existing.copyWith(value: value),
+              dedupToleranceUs: toleranceUs)
+          .recomputeAutoTangents();
+    } else if (prev?.interpolation == KeyframeInterpolation.bezier) {
+      nextTrack = _insertKeyOnCurve(track, localUs, value: value);
+    } else {
+      nextTrack = track
+          .upsertKeyframe(
+            KeyframePoint(
+              id: _newId(),
+              offsetUs: localUs,
+              value: value,
+              interpolation:
+                  prev?.interpolation ?? KeyframeInterpolation.linear,
+            ),
+            dedupToleranceUs: toleranceUs,
+          )
+          .recomputeAutoTangents();
+    }
     var nextTransform = clip.transform
         .withTrack(param, nextTrack)
         .withBaseValue(param, value);
@@ -2722,15 +2736,39 @@ class ProjectNotifier extends Notifier<ProjectState> {
     final effectiveInterp = interpolation ??
         existing?.interpolation ??
         KeyframeInterpolation.linear;
-    final point = KeyframePoint(
-      id: existing?.id ?? _newId(),
-      offsetUs: existing?.offsetUs ?? localOffsetUs,
-      value: effectiveValue,
-      interpolation: effectiveInterp,
-    );
-    final nextTrack = kfTrack
-        .copyWith(enabled: true)
-        .upsertKeyframe(point, dedupToleranceUs: toleranceUs);
+    final prev =
+        kfTrack.previousKeyframeBefore(localOffsetUs, toleranceUs: toleranceUs);
+    final KeyframePoint point;
+    final KeyframeTrack nextTrack;
+    if (existing == null &&
+        prev?.interpolation == KeyframeInterpolation.bezier &&
+        (interpolation == null ||
+            interpolation == KeyframeInterpolation.bezier)) {
+      // Inside (or right after) a bezier segment: split it exactly so the
+      // curve keeps its shape; an explicit value then moves the new key.
+      final id = _newId();
+      nextTrack = _insertKeyOnCurve(
+        kfTrack.copyWith(enabled: true),
+        localOffsetUs,
+        id: id,
+        value: value,
+      );
+      point = nextTrack.keyframes.firstWhere((k) => k.id == id);
+    } else {
+      point = existing != null
+          ? existing.copyWith(
+              value: effectiveValue, interpolation: effectiveInterp)
+          : KeyframePoint(
+              id: _newId(),
+              offsetUs: localOffsetUs,
+              value: effectiveValue,
+              interpolation: effectiveInterp,
+            );
+      nextTrack = kfTrack
+          .copyWith(enabled: true)
+          .upsertKeyframe(point, dedupToleranceUs: toleranceUs)
+          .recomputeAutoTangents();
+    }
     final nextTransform = clip.transform
         .withTrack(param, nextTrack)
         .withBaseValue(param, effectiveValue);
@@ -2769,8 +2807,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
       );
     }
     if (nextTrack == kfTrack) return false;
+    // Neighbours keep their handles as they are; `auto` keys adapt.
     updateClip(
-      clip.copyWith(transform: clip.transform.withTrack(param, nextTrack)),
+      clip.copyWith(
+        transform: clip.transform
+            .withTrack(param, nextTrack.recomputeAutoTangents()),
+      ),
       description: 'Remove keyframe',
     );
     return true;
@@ -2778,11 +2820,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
 
   /// Toggles a keyframe at the current playhead position for [param]:
   /// removes it if one exists at the playhead, or adds one with the current
-  /// evaluated value if none exists.
+  /// evaluated value if none exists. Without [interpolation] a key added
+  /// inside a bezier segment splits it exactly; elsewhere it is linear.
   bool toggleKeyframeAtPlayhead(
     String clipId,
     TransformParam param, {
-    KeyframeInterpolation interpolation = KeyframeInterpolation.linear,
+    KeyframeInterpolation? interpolation,
   }) {
     final clip = state.project.clipById(clipId);
     if (clip == null) return false;
@@ -2832,10 +2875,8 @@ class ProjectNotifier extends Notifier<ProjectState> {
     }
     if (target == null) return false;
     if (target.interpolation == interpolation) return true;
-    final nextTrack = kfTrack.upsertKeyframe(
-      target.copyWith(interpolation: interpolation),
-      dedupToleranceUs: 0,
-    );
+    // Bezier is converted from the preset exactly (no jump in the curve).
+    final nextTrack = kfTrack.withInterpolation(target.id, interpolation);
     updateClip(
       clip.copyWith(transform: clip.transform.withTrack(param, nextTrack)),
       description: 'Change keyframe interpolation',
@@ -2874,6 +2915,238 @@ class ProjectNotifier extends Notifier<ProjectState> {
           nextEnabled ? 'Enable parameter animation' : 'Disable parameter animation',
     );
     return true;
+  }
+
+  /// Inserts a key at [localUs] without changing [track]'s curve
+  /// ([KeyframeTrack.insertPreservingCurve]); a given [value] then moves the
+  /// new key, and `auto` keys are recomputed.
+  KeyframeTrack _insertKeyOnCurve(
+    KeyframeTrack track,
+    int localUs, {
+    String? id,
+    double? value,
+  }) {
+    final newId = id ?? _newId();
+    var next = track.insertPreservingCurve(localUs, id: newId);
+    if (value != null) next = next.withMovedKey(newId, value: value);
+    return next.recomputeAutoTangents();
+  }
+
+  /// Clip [clipId] when it exists and its track is not locked.
+  TimelineClip? _editableClip(String clipId) {
+    final clip = state.project.clipById(clipId);
+    if (clip == null) return null;
+    final trackModel =
+        state.project.tracks.where((t) => t.id == clip.trackId).firstOrNull;
+    if (trackModel?.locked ?? false) return null;
+    return clip;
+  }
+
+  /// [clip] with [edit] applied to [param]'s keyframe track, or `null` when
+  /// [keyframeId] is not on that track.
+  TimelineClip? _withTrackEdit(
+    TimelineClip clip,
+    TransformParam param,
+    String keyframeId,
+    KeyframeTrack Function(KeyframeTrack track) edit,
+  ) {
+    final track = clip.transform.trackFor(param);
+    if (!track.keyframes.any((k) => k.id == keyframeId)) return null;
+    return clip.copyWith(
+      transform: clip.transform.withTrack(param, edit(track)),
+    );
+  }
+
+  bool _commitTrackEdit(
+    String clipId,
+    TransformParam param,
+    String keyframeId,
+    KeyframeTrack Function(KeyframeTrack track) edit,
+    String description,
+  ) {
+    final clip = _editableClip(clipId);
+    if (clip == null) return false;
+    final next = _withTrackEdit(clip, param, keyframeId, edit);
+    if (next == null) return false;
+    updateClip(next, description: description);
+    return true;
+  }
+
+  /// [clip] with keyframe [keyframeId] of [param] moved to [offsetUs]
+  /// (clamped to the clip, frame-snapped except for audio, kept between its
+  /// neighbours) and/or set to [value]. Pure: for gestures use with
+  /// [updateKeyframeGesture]; `null` when the key does not exist.
+  TimelineClip? withKeyframeMoved(
+    TimelineClip clip,
+    TransformParam param,
+    String keyframeId, {
+    int? offsetUs,
+    double? value,
+  }) {
+    int? local;
+    if (offsetUs != null) {
+      final clamped = offsetUs.clamp(0, clip.durationUs);
+      local = clip.kind == ClipKind.audio
+          ? clamped
+          : state.project.fps.snapToFrameUs(clamped).clamp(0, clip.durationUs);
+    }
+    return _withTrackEdit(clip, param, keyframeId,
+        (t) => t.withMovedKey(keyframeId, offsetUs: local, value: value));
+  }
+
+  /// [clip] with new handles on keyframe [keyframeId] of [param]
+  /// ([KeyframeTrack.withHandles]: preset segments convert exactly first,
+  /// `aligned` keys keep both handles on one line, [breakAlignment] makes
+  /// the key `free`). Pure; `null` when the key does not exist.
+  TimelineClip? withKeyframeHandles(
+    TimelineClip clip,
+    TransformParam param,
+    String keyframeId, {
+    KeyframeTangent? inTangent,
+    KeyframeTangent? outTangent,
+    bool breakAlignment = false,
+  }) {
+    return _withTrackEdit(
+      clip,
+      param,
+      keyframeId,
+      (t) => t.withHandles(
+        keyframeId,
+        inTangent: inTangent,
+        outTangent: outTangent,
+        breakAlignment: breakAlignment,
+      ),
+    );
+  }
+
+  /// Moves a keyframe and/or changes its value as one undoable command.
+  bool moveKeyframe(
+    String clipId,
+    TransformParam param,
+    String keyframeId, {
+    int? offsetUs,
+    double? value,
+  }) {
+    final clip = _editableClip(clipId);
+    if (clip == null) return false;
+    final next = withKeyframeMoved(clip, param, keyframeId,
+        offsetUs: offsetUs, value: value);
+    if (next == null) return false;
+    updateClip(next, description: 'Move keyframe');
+    return true;
+  }
+
+  /// Sets keyframe handles as one undoable command
+  /// (see [withKeyframeHandles]).
+  bool setKeyframeHandles(
+    String clipId,
+    TransformParam param,
+    String keyframeId, {
+    KeyframeTangent? inTangent,
+    KeyframeTangent? outTangent,
+    bool breakAlignment = false,
+  }) {
+    final clip = _editableClip(clipId);
+    if (clip == null) return false;
+    final next = withKeyframeHandles(clip, param, keyframeId,
+        inTangent: inTangent,
+        outTangent: outTangent,
+        breakAlignment: breakAlignment);
+    if (next == null) return false;
+    updateClip(next, description: 'Edit keyframe handles');
+    return true;
+  }
+
+  /// Sets the tangent mode of a keyframe as one undoable command
+  /// ([KeyframeTrack.withTangentMode]).
+  bool setKeyframeTangentMode(
+    String clipId,
+    TransformParam param,
+    String keyframeId,
+    KeyframeTangentMode mode,
+  ) {
+    return _commitTrackEdit(clipId, param, keyframeId,
+        (t) => t.withTangentMode(keyframeId, mode), 'Change tangent mode');
+  }
+
+  /// Clip state before the running keyframe gesture, if any.
+  TimelineClip? _gestureBefore;
+  int? _gestureSyncFrameId;
+
+  bool get isKeyframeGestureActive => _gestureBefore != null;
+
+  /// Starts a gesture (drag of a key or handle) on [clipId]: intermediate
+  /// states go through [updateKeyframeGesture] without history, the end is
+  /// one Undo step ([commitKeyframeGesture]) or a rollback
+  /// ([cancelKeyframeGesture], e.g. Esc). A gesture still running is
+  /// committed first. Returns false for a missing clip or a locked track.
+  bool beginKeyframeGesture(String clipId) {
+    if (_gestureBefore != null) commitKeyframeGesture();
+    final clip = _editableClip(clipId);
+    if (clip == null) return false;
+    _gestureBefore = clip;
+    return true;
+  }
+
+  /// Shows [updated] (same clip as the gesture) without history. The
+  /// engine is synced at most once per frame instead of on every call.
+  void updateKeyframeGesture(TimelineClip updated) {
+    final before = _gestureBefore;
+    if (before == null || before.id != updated.id) return;
+    _replaceClipInState(updated);
+    if (_gestureSyncFrameId != null) return;
+    final scheduler = SchedulerBinding.instance;
+    _gestureSyncFrameId = scheduler.scheduleFrameCallback((_) {
+      _gestureSyncFrameId = null;
+      _syncEngine();
+    });
+    scheduler.ensureVisualUpdate();
+  }
+
+  /// Ends the gesture as one [UpdateClipCommand] (nothing when unchanged).
+  bool commitKeyframeGesture({String? description}) {
+    final before = _gestureBefore;
+    if (before == null) return false;
+    _gestureBefore = null;
+    final hadPendingSync = _cancelGestureSync();
+    final current = state.project.clipById(before.id);
+    if (current == null || current == before) {
+      if (hadPendingSync) _syncEngine();
+      return false;
+    }
+    commitClipUpdate(before, current,
+        description: description ?? 'Edit keyframes');
+    return true;
+  }
+
+  /// Rolls the gesture back without touching the history.
+  void cancelKeyframeGesture() {
+    final before = _gestureBefore;
+    if (before == null) return;
+    _gestureBefore = null;
+    _cancelGestureSync();
+    if (state.project.clipById(before.id) != before) {
+      _replaceClipInState(before);
+    }
+    _syncEngine();
+  }
+
+  bool _cancelGestureSync() {
+    final id = _gestureSyncFrameId;
+    if (id == null) return false;
+    _gestureSyncFrameId = null;
+    SchedulerBinding.instance.cancelFrameCallbackWithId(id);
+    return true;
+  }
+
+  void _replaceClipInState(TimelineClip updated) {
+    state = state.copyWith(
+      project: state.project.copyWith(
+        clips: state.project.clips
+            .map((c) => c.id == updated.id ? updated : c)
+            .toList(),
+      ),
+    );
   }
 
   /// Seeks the playhead to the previous keyframe before the current playhead on

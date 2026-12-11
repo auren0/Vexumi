@@ -184,6 +184,131 @@ abstract final class KeyframeCurveMath {
   }
 }
 
+/// Cubic Bezier form of the segment `k0 -> k1` in normalized time: control
+/// times `0, x1, 1 - inX, 1`, absolute control values `v0, y1, y2, v1`.
+/// Built exactly as [KeyframeCurveMath.evaluateBezierSegment] (bezier) or
+/// [KeyframeCurveMath.presetAsBezier] (presets), so [paramAt] yields the
+/// parameter the evaluator uses. Edit operations only; never evaluated.
+class _SegmentCubic {
+  const _SegmentCubic(this.v0, this.x1, this.y1, this.inX, this.y2, this.v1);
+
+  final double v0;
+  final double x1;
+  final double y1;
+  final double inX;
+  final double y2;
+  final double v1;
+
+  double get x2 => 1.0 - inX;
+
+  /// `x(s) == s`: the evaluator's fast path, exact for converted presets.
+  bool get isLinearTime =>
+      x1 == KeyframeCurveMath.oneThird && inX == KeyframeCurveMath.oneThird;
+
+  /// `null` for hold (a step has no Bezier form).
+  static _SegmentCubic? of(KeyframePoint k0, KeyframePoint k1) {
+    if (k0.interpolation == KeyframeInterpolation.bezier) {
+      final dv = k1.value - k0.value;
+      final out = k0.outTangent;
+      final inT = k1.inTangent;
+      return _SegmentCubic(
+        k0.value,
+        out == null
+            ? KeyframeCurveMath.oneThird
+            : out.x.clamp(0.0, 1.0).toDouble(),
+        k0.value + (out == null ? dv / 3.0 : out.y),
+        inT == null
+            ? KeyframeCurveMath.oneThird
+            : inT.x.clamp(0.0, 1.0).toDouble(),
+        k1.value + (inT == null ? -dv / 3.0 : inT.y),
+        k1.value,
+      );
+    }
+    final conv = KeyframeCurveMath.presetAsBezier(
+        k0.interpolation, k0.value, k1.value);
+    if (conv == null) return null;
+    return _SegmentCubic(
+      k0.value,
+      conv.out.x,
+      k0.value + conv.out.y,
+      conv.inTangent.x,
+      k1.value + conv.inTangent.y,
+      k1.value,
+    );
+  }
+
+  double paramAt(double t) => isLinearTime
+      ? t.clamp(0.0, 1.0).toDouble()
+      : KeyframeCurveMath.solveBezierParam(t, x1, x2);
+
+  double timeAt(double s) => KeyframeCurveMath.bezierValue(0.0, x1, x2, 1.0, s);
+
+  /// Parameter where `x'(s)` has its interior minimum (the curve moves
+  /// fastest in value per unit time), or `null` when `x'` has none.
+  /// Sub-pieces not containing it always have time handles in `[0, 1]`.
+  double? get slowestTimeParam {
+    final a = x1;
+    final b = x2 - x1;
+    final c = 1.0 - x2;
+    final denom = a - 2.0 * b + c;
+    if (denom <= 0.0) return null;
+    final s = (a - b) / denom;
+    return (s > 0.0 && s < 1.0) ? s : null;
+  }
+
+  /// Blossom (polar form) of a cubic with control values `p0..p3`;
+  /// `f(a,a,a)` is the point at `a`, `f(a,a,b)`/`f(a,b,b)` are the inner
+  /// control points of the piece `[a, b]` (generalized de Casteljau).
+  static double _blossom(double p0, double p1, double p2, double p3, double a,
+      double b, double c) {
+    final q0 = p0 + (p1 - p0) * a;
+    final q1 = p1 + (p2 - p1) * a;
+    final q2 = p2 + (p3 - p2) * a;
+    final r0 = q0 + (q1 - q0) * b;
+    final r1 = q1 + (q2 - q1) * b;
+    return r0 + (r1 - r0) * c;
+  }
+
+  /// Handles of the piece between parameters [a] < [b], renormalized to the
+  /// piece's own time span. [exact] is false when a time handle had to be
+  /// clamped into `[0, 1]` (the piece is then not representable exactly).
+  ({KeyframeTangent out, KeyframeTangent inTangent, bool exact}) piece(
+      double a, double b) {
+    final ya = _blossom(v0, y1, y2, v1, a, a, a);
+    final yq1 = _blossom(v0, y1, y2, v1, a, a, b);
+    final yq2 = _blossom(v0, y1, y2, v1, a, b, b);
+    final yb = _blossom(v0, y1, y2, v1, b, b, b);
+    if (isLinearTime) {
+      return (
+        out: KeyframeTangent(KeyframeCurveMath.oneThird, yq1 - ya),
+        inTangent: KeyframeTangent(KeyframeCurveMath.oneThird, yq2 - yb),
+        exact: true,
+      );
+    }
+    final xa = _blossom(0.0, x1, x2, 1.0, a, a, a);
+    final xq1 = _blossom(0.0, x1, x2, 1.0, a, a, b);
+    final xq2 = _blossom(0.0, x1, x2, 1.0, a, b, b);
+    final xb = _blossom(0.0, x1, x2, 1.0, b, b, b);
+    final dx = xb - xa;
+    if (!(dx > 0.0)) {
+      return (
+        out: KeyframeTangent(KeyframeCurveMath.oneThird, (yb - ya) / 3.0),
+        inTangent: KeyframeTangent(KeyframeCurveMath.oneThird, (ya - yb) / 3.0),
+        exact: false,
+      );
+    }
+    final ox = (xq1 - xa) / dx;
+    final ix = (xb - xq2) / dx;
+    const eps = 1e-12;
+    final exact = ox >= -eps && ox <= 1.0 + eps && ix >= -eps && ix <= 1.0 + eps;
+    return (
+      out: KeyframeTangent(ox.clamp(0.0, 1.0).toDouble(), yq1 - ya),
+      inTangent: KeyframeTangent(ix.clamp(0.0, 1.0).toDouble(), yq2 - yb),
+      exact: exact,
+    );
+  }
+}
+
 enum TransformParam {
   posX,
   posY,
@@ -473,13 +598,486 @@ class KeyframeTrack {
     );
   }
 
+  /// Raw curve value at [offsetUs], also for a disabled track (edit
+  /// operations preserve the curve whether or not it is currently rendered).
+  double _curveValueAt(int offsetUs) =>
+      (enabled ? this : KeyframeTrack(keyframes: keyframes))
+          .evaluateAt(offsetUs, fallbackValue: 0.0);
+
+  int _indexOf(String id) => keyframes.indexWhere((k) => k.id == id);
+
+  /// Inserts a key at every offset of [cutIds] (offset → new key id) lying
+  /// strictly inside a segment, without changing the curve:
+  /// - hold/linear: a plain key on the curve with the segment's
+  ///   interpolation (exact);
+  /// - ease presets and bezier: the segment is re-expressed as exact Bezier
+  ///   pieces split at the parameter whose time is the cut (de Casteljau via
+  ///   blossoming). A piece whose time handles would leave `[0, 1]` (only
+  ///   possible around the point where `x'(s)` is smallest) gets an extra
+  ///   key there, after which every piece is representable.
+  /// Keys whose neighbours change keep their handles; an `auto`/`aligned`
+  /// mode is settled (see [_settledMode]) so a later auto recomputation
+  /// cannot move them. New exact-chain keys get [newKeyMode]; auxiliary
+  /// keys are `aligned` (the curve is smooth there).
+  List<KeyframePoint> _withCurvePreservingCuts(
+    Map<int, String> cutIds, {
+    KeyframeTangentMode? newKeyMode,
+  }) {
+    final keys = List<KeyframePoint>.of(keyframes);
+    if (keys.length < 2 || cutIds.isEmpty) return keys;
+    final sortedCuts = cutIds.keys.toList()..sort();
+    final touched = <String>{};
+    for (var i = keys.length - 2; i >= 0; i--) {
+      final k0 = keys[i];
+      final k1 = keys[i + 1];
+      final inside = [
+        for (final c in sortedCuts)
+          if (c > k0.offsetUs && c < k1.offsetUs) c,
+      ];
+      if (inside.isEmpty) continue;
+      touched
+        ..add(k0.id)
+        ..add(k1.id);
+      final cubic = k0.interpolation == KeyframeInterpolation.linear
+          ? null
+          : _SegmentCubic.of(k0, k1);
+      if (cubic == null) {
+        keys.insertAll(i + 1, [
+          for (final c in inside)
+            KeyframePoint(
+              id: cutIds[c]!,
+              offsetUs: c,
+              value: _curveValueAt(c),
+              interpolation: k0.interpolation,
+            ),
+        ]);
+        continue;
+      }
+      final chain = _exactPieces(cubic, k0.offsetUs, k1.offsetUs, inside);
+      final offs = chain.offsets;
+      keys[i] = k0.copyWith(
+        interpolation: KeyframeInterpolation.bezier,
+        outTangent: chain.outs.first,
+      );
+      keys[i + 1] = k1.copyWith(inTangent: chain.ins.last);
+      keys.insertAll(i + 1, [
+        for (var j = 1; j < offs.length - 1; j++)
+          KeyframePoint(
+            id: cutIds[offs[j]] ?? '${k0.id}_aux${offs[j]}',
+            offsetUs: offs[j],
+            value: _curveValueAt(offs[j]),
+            interpolation: KeyframeInterpolation.bezier,
+            inTangent: chain.ins[j - 1],
+            outTangent: chain.outs[j],
+            tangentMode: cutIds.containsKey(offs[j])
+                ? newKeyMode
+                : KeyframeTangentMode.aligned,
+          ),
+      ]);
+    }
+    for (var i = 0; i < keys.length; i++) {
+      if (touched.contains(keys[i].id)) keys[i] = _settledMode(keys, i);
+    }
+    return keys;
+  }
+
+  /// Exact pieces of [cubic] (segment `o0 -> o1`) between consecutive
+  /// offsets `o0, cuts..., o1`, plus at most one auxiliary cut (see
+  /// [_withCurvePreservingCuts]).
+  static ({
+    List<int> offsets,
+    List<KeyframeTangent> outs,
+    List<KeyframeTangent> ins,
+  }) _exactPieces(_SegmentCubic cubic, int o0, int o1, List<int> cuts) {
+    final span = (o1 - o0).toDouble();
+    final offsets = <int>[o0, ...cuts, o1];
+    double paramOf(int o) => o == o0
+        ? 0.0
+        : (o == o1 ? 1.0 : cubic.paramAt((o - o0) / span));
+    var params = [for (final o in offsets) paramOf(o)];
+    List<({KeyframeTangent out, KeyframeTangent inTangent, bool exact})>
+        build() => [
+              for (var j = 0; j + 1 < params.length; j++)
+                cubic.piece(params[j], params[j + 1]),
+            ];
+    var pieces = build();
+    final sm = cubic.slowestTimeParam;
+    if (sm != null) {
+      for (var j = 0; j < pieces.length; j++) {
+        if (pieces[j].exact || !(params[j] < sm && sm < params[j + 1])) {
+          continue;
+        }
+        final aux = (o0 + cubic.timeAt(sm) * span).round();
+        if (aux > offsets[j] && aux < offsets[j + 1]) {
+          offsets.insert(j + 1, aux);
+          params = [for (final o in offsets) paramOf(o)];
+          pieces = build();
+        }
+        break;
+      }
+    }
+    return (
+      offsets: offsets,
+      outs: [for (final p in pieces) p.out],
+      ins: [for (final p in pieces) p.inTangent],
+    );
+  }
+
+  /// Whether the handles of `keys[i]` are collinear (smooth) in time/value
+  /// space. Missing handles, missing neighbours and zero-length handles count
+  /// as collinear.
+  static bool _handlesCollinear(List<KeyframePoint> keys, int i) {
+    final k = keys[i];
+    final out = k.outTangent;
+    final inT = k.inTangent;
+    if (out == null || inT == null || i == 0 || i + 1 >= keys.length) {
+      return true;
+    }
+    final hPrev = (k.offsetUs - keys[i - 1].offsetUs).toDouble();
+    final hNext = (keys[i + 1].offsetUs - k.offsetUs).toDouble();
+    // Forward directions: out handle, and the curve arriving at the key.
+    final ax = out.x * hNext;
+    final ay = out.y;
+    final bx = inT.x * hPrev;
+    final by = -inT.y;
+    if ((ax == 0.0 && ay == 0.0) || (bx == 0.0 && by == 0.0)) return true;
+    final cross = ax * by - ay * bx;
+    final scale = (ax * by).abs() + (ay * bx).abs();
+    return cross.abs() <= 1e-9 * scale && ax * bx + ay * by > 0.0;
+  }
+
+  /// `auto` → `aligned` (or `free` if the handles are not collinear);
+  /// `aligned` → `free` if not collinear. With [assignIfUnset] an unset mode
+  /// is assigned the same way; otherwise it stays unset (legacy keys keep
+  /// their JSON).
+  static KeyframePoint _settledMode(List<KeyframePoint> keys, int i,
+      {bool assignIfUnset = false}) {
+    final k = keys[i];
+    final mode = k.tangentMode;
+    if (mode == KeyframeTangentMode.free) return k;
+    if (mode == null && !assignIfUnset) return k;
+    final next = _handlesCollinear(keys, i)
+        ? KeyframeTangentMode.aligned
+        : KeyframeTangentMode.free;
+    return next == mode ? k : k.copyWith(tangentMode: next);
+  }
+
+  /// Inserts a key at [offsetUs] with id [id] without changing the curve
+  /// (≤ 1e-9; see [_withCurvePreservingCuts]). Before the first or after the
+  /// last key the curve is constant and stays so. Returns this when a key
+  /// already sits at [offsetUs] or the track is empty.
+  KeyframeTrack insertPreservingCurve(int offsetUs, {required String id}) {
+    final offset = offsetUs < 0 ? 0 : offsetUs;
+    if (keyframes.isEmpty || keyframes.any((k) => k.offsetUs == offset)) {
+      return this;
+    }
+    if (offset < keyframes.first.offsetUs) {
+      return KeyframeTrack(enabled: enabled, keyframes: [
+        KeyframePoint(id: id, offsetUs: offset, value: keyframes.first.value),
+        ...keyframes,
+      ]);
+    }
+    if (offset > keyframes.last.offsetUs) {
+      final keys = List<KeyframePoint>.of(keyframes);
+      final last = keys.last;
+      if (last.interpolation == KeyframeInterpolation.bezier) {
+        // The new segment joins equal values; a flat out handle keeps it flat.
+        keys[keys.length - 1] = last.copyWith(
+            outTangent: const KeyframeTangent(KeyframeCurveMath.oneThird, 0.0));
+      }
+      keys.add(KeyframePoint(
+        id: id,
+        offsetUs: offset,
+        value: last.value,
+        interpolation: last.interpolation,
+      ));
+      keys[keys.length - 2] = _settledMode(keys, keys.length - 2);
+      return KeyframeTrack(enabled: enabled, keyframes: keys);
+    }
+    return KeyframeTrack(
+      enabled: enabled,
+      keyframes: _withCurvePreservingCuts(
+        {offset: id},
+        newKeyMode: KeyframeTangentMode.aligned,
+      ),
+    );
+  }
+
+  /// Rewrites the handles of every `auto` key (no-op without such keys, so
+  /// legacy tracks are untouched). Auto-clamped rule: slope 0 at the first
+  /// and last key and at local extrema (neighbour secants of opposite sign
+  /// or zero); otherwise the weighted harmonic mean of the neighbour secants
+  /// (Fritsch–Butland/PCHIP), which is ≤ 3× either secant, so every segment
+  /// between auto keys satisfies the Fritsch–Carlson monotonicity condition
+  /// (no overshoot). Handle length is 1/3 of the adjacent segment. The
+  /// result is written explicitly, so the C++ evaluator needs no auto rule.
+  KeyframeTrack recomputeAutoTangents() {
+    if (!keyframes.any((k) => k.tangentMode == KeyframeTangentMode.auto)) {
+      return this;
+    }
+    final keys = List<KeyframePoint>.of(keyframes);
+    final n = keys.length;
+    for (var i = 0; i < n; i++) {
+      final k = keys[i];
+      if (k.tangentMode != KeyframeTangentMode.auto) continue;
+      final hPrev =
+          i > 0 ? (k.offsetUs - keyframes[i - 1].offsetUs).toDouble() : 0.0;
+      final hNext = i + 1 < n
+          ? (keyframes[i + 1].offsetUs - k.offsetUs).toDouble()
+          : 0.0;
+      var slope = 0.0;
+      if (hPrev > 0.0 && hNext > 0.0) {
+        final d0 = (k.value - keyframes[i - 1].value) / hPrev;
+        final d1 = (keyframes[i + 1].value - k.value) / hNext;
+        if (d0 * d1 > 0.0) {
+          final w1 = 2.0 * hNext + hPrev;
+          final w2 = hNext + 2.0 * hPrev;
+          slope = (w1 + w2) / (w1 / d0 + w2 / d1);
+        }
+      }
+      keys[i] = KeyframePoint(
+        id: k.id,
+        offsetUs: k.offsetUs,
+        value: k.value,
+        interpolation: k.interpolation,
+        inTangent: hPrev > 0.0
+            ? KeyframeTangent(KeyframeCurveMath.oneThird, -slope * hPrev / 3.0)
+            : null,
+        outTangent: hNext > 0.0
+            ? KeyframeTangent(KeyframeCurveMath.oneThird, slope * hNext / 3.0)
+            : null,
+        tangentMode: KeyframeTangentMode.auto,
+      );
+    }
+    return KeyframeTrack(enabled: enabled, keyframes: keys);
+  }
+
+  /// Makes the segment starting at key [id] a bezier segment. Preset
+  /// segments convert exactly ([KeyframeCurveMath.presetAsBezier]), so the
+  /// curve does not move; a hold step has no Bezier form and becomes the
+  /// linear-equivalent curve. An unset tangent mode of the two keys is
+  /// assigned (`aligned` when smooth, else `free`); `auto` keys are settled
+  /// so their exact handles survive.
+  KeyframeTrack withBezierFromPreset(String id) {
+    final i = _indexOf(id);
+    if (i < 0) return this;
+    final keys = List<KeyframePoint>.of(keyframes);
+    final k0 = keys[i];
+    if (k0.interpolation == KeyframeInterpolation.bezier) return this;
+    if (i + 1 >= keys.length) {
+      keys[i] = k0.copyWith(interpolation: KeyframeInterpolation.bezier);
+      return KeyframeTrack(enabled: enabled, keyframes: keys);
+    }
+    final k1 = keys[i + 1];
+    final conv = KeyframeCurveMath.presetAsBezier(
+      k0.interpolation == KeyframeInterpolation.hold
+          ? KeyframeInterpolation.linear
+          : k0.interpolation,
+      k0.value,
+      k1.value,
+    )!;
+    keys[i] = k0.copyWith(
+      interpolation: KeyframeInterpolation.bezier,
+      outTangent: conv.out,
+    );
+    keys[i + 1] = k1.copyWith(inTangent: conv.inTangent);
+    keys[i] = _settledMode(keys, i, assignIfUnset: true);
+    keys[i + 1] = _settledMode(keys, i + 1, assignIfUnset: true);
+    return KeyframeTrack(enabled: enabled, keyframes: keys);
+  }
+
+  /// Sets the interpolation of the segment starting at key [id]. Choosing
+  /// bezier converts without a jump ([withBezierFromPreset]); leaving bezier
+  /// drops the segment's handles (`auto` keys get theirs recomputed).
+  KeyframeTrack withInterpolation(String id, KeyframeInterpolation interp) {
+    final i = _indexOf(id);
+    if (i < 0 || keyframes[i].interpolation == interp) return this;
+    if (interp == KeyframeInterpolation.bezier) return withBezierFromPreset(id);
+    final keys = List<KeyframePoint>.of(keyframes);
+    final k0 = keys[i];
+    if (k0.interpolation == KeyframeInterpolation.bezier) {
+      keys[i] = KeyframePoint(
+        id: k0.id,
+        offsetUs: k0.offsetUs,
+        value: k0.value,
+        interpolation: interp,
+        inTangent: k0.inTangent,
+        tangentMode: k0.tangentMode,
+      );
+      if (i + 1 < keys.length) {
+        final k1 = keys[i + 1];
+        keys[i + 1] = KeyframePoint(
+          id: k1.id,
+          offsetUs: k1.offsetUs,
+          value: k1.value,
+          interpolation: k1.interpolation,
+          outTangent: k1.outTangent,
+          tangentMode: k1.tangentMode,
+        );
+      }
+    } else {
+      keys[i] = k0.copyWith(interpolation: interp);
+    }
+    return KeyframeTrack(enabled: enabled, keyframes: keys)
+        .recomputeAutoTangents();
+  }
+
+  /// Handle of `keys[i]` into the segment on [outSide], as the evaluator
+  /// sees it (missing = linear-equivalent). `null` without that segment.
+  static KeyframeTangent? _effectiveHandle(
+      List<KeyframePoint> keys, int i, bool outSide) {
+    final k = keys[i];
+    if (outSide) {
+      if (i + 1 >= keys.length) return null;
+      return k.outTangent ??
+          KeyframeTangent(
+              KeyframeCurveMath.oneThird, (keys[i + 1].value - k.value) / 3.0);
+    }
+    if (i == 0) return null;
+    return k.inTangent ??
+        KeyframeTangent(
+            KeyframeCurveMath.oneThird, (keys[i - 1].value - k.value) / 3.0);
+  }
+
+  /// Rotates the handle of `keys[i]` opposite to [fromOutSide] onto the line
+  /// of the other one, keeping its time fraction (aligned mode).
+  static KeyframePoint _alignedOpposite(
+      List<KeyframePoint> keys, int i, bool fromOutSide) {
+    final k = keys[i];
+    final src = _effectiveHandle(keys, i, fromOutSide);
+    final dst = _effectiveHandle(keys, i, !fromOutSide);
+    if (src == null || dst == null) return k;
+    final hPrev = (k.offsetUs - keys[i - 1].offsetUs).toDouble();
+    final hNext = (keys[i + 1].offsetUs - k.offsetUs).toDouble();
+    // Forward direction (dt, dv) of the source handle.
+    final dt = src.x * (fromOutSide ? hNext : hPrev);
+    final dv = fromOutSide ? src.y : -src.y;
+    final KeyframeTangent aligned;
+    if (dt > 0.0) {
+      final slope = dv / dt;
+      aligned = fromOutSide
+          ? KeyframeTangent(dst.x, -slope * dst.x * hPrev)
+          : KeyframeTangent(dst.x, slope * dst.x * hNext);
+    } else {
+      // Vertical source: the opposite handle points straight the other way.
+      final len = dst.y.abs();
+      aligned = fromOutSide
+          ? KeyframeTangent(0.0, dv > 0.0 ? -len : len)
+          : KeyframeTangent(0.0, dv > 0.0 ? len : -len);
+    }
+    return fromOutSide
+        ? k.copyWith(inTangent: aligned)
+        : k.copyWith(outTangent: aligned);
+  }
+
+  static KeyframeTangent _sanitizedHandle(KeyframeTangent t) =>
+      KeyframeTangent(t.x.clamp(0.0, 1.0).toDouble(), t.y);
+
+  /// Sets handles of key [id] (`x` clamped to `[0, 1]`). A non-bezier
+  /// segment the edited handle lives in is first converted
+  /// ([withBezierFromPreset]). Editing an `auto` key makes it `aligned`;
+  /// [breakAlignment] makes it `free`. For an `aligned` key, editing one
+  /// handle rotates the other onto the same line (keeping its time
+  /// fraction) when that side is a bezier segment.
+  KeyframeTrack withHandles(
+    String id, {
+    KeyframeTangent? inTangent,
+    KeyframeTangent? outTangent,
+    bool breakAlignment = false,
+  }) {
+    if (inTangent == null && outTangent == null) return this;
+    var track = this;
+    final i = _indexOf(id);
+    if (i < 0) return this;
+    if (outTangent != null &&
+        i + 1 < keyframes.length &&
+        keyframes[i].interpolation != KeyframeInterpolation.bezier) {
+      track = track.withBezierFromPreset(id);
+    }
+    if (inTangent != null &&
+        i > 0 &&
+        track.keyframes[i - 1].interpolation != KeyframeInterpolation.bezier) {
+      track = track.withBezierFromPreset(track.keyframes[i - 1].id);
+    }
+    final keys = List<KeyframePoint>.of(track.keyframes);
+    final k = keys[i];
+    var mode = k.tangentMode;
+    if (breakAlignment) {
+      mode = KeyframeTangentMode.free;
+    } else if (mode == KeyframeTangentMode.auto) {
+      mode = KeyframeTangentMode.aligned;
+    }
+    keys[i] = KeyframePoint(
+      id: k.id,
+      offsetUs: k.offsetUs,
+      value: k.value,
+      interpolation: k.interpolation,
+      outTangent: outTangent == null ? k.outTangent : _sanitizedHandle(outTangent),
+      inTangent: inTangent == null ? k.inTangent : _sanitizedHandle(inTangent),
+      tangentMode: mode,
+    );
+    if (mode == KeyframeTangentMode.aligned &&
+        (inTangent == null) != (outTangent == null)) {
+      final fromOut = outTangent != null;
+      final oppositeIsBezier = fromOut
+          ? (i > 0 &&
+              keys[i - 1].interpolation == KeyframeInterpolation.bezier)
+          : (i + 1 < keys.length &&
+              keys[i].interpolation == KeyframeInterpolation.bezier);
+      if (oppositeIsBezier) keys[i] = _alignedOpposite(keys, i, fromOut);
+    }
+    return KeyframeTrack(enabled: enabled, keyframes: keys)
+        .recomputeAutoTangents();
+  }
+
+  /// Sets the tangent mode of key [id]: `auto` recomputes its handles,
+  /// `aligned` rotates the in handle onto the out handle's line when both
+  /// sides are bezier segments, `free` only records the mode.
+  KeyframeTrack withTangentMode(String id, KeyframeTangentMode mode) {
+    final i = _indexOf(id);
+    if (i < 0) return this;
+    final keys = List<KeyframePoint>.of(keyframes);
+    keys[i] = keys[i].copyWith(tangentMode: mode);
+    if (mode == KeyframeTangentMode.aligned &&
+        i > 0 &&
+        i + 1 < keys.length &&
+        keys[i].interpolation == KeyframeInterpolation.bezier &&
+        keys[i - 1].interpolation == KeyframeInterpolation.bezier) {
+      keys[i] = keys[i].copyWith(outTangent: _effectiveHandle(keys, i, true));
+      keys[i] = _alignedOpposite(keys, i, true);
+    }
+    return KeyframeTrack(enabled: enabled, keyframes: keys)
+        .recomputeAutoTangents();
+  }
+
+  /// Moves key [id] to [offsetUs] (kept strictly between its neighbours and
+  /// ≥ 0, so keys never reorder or merge) and/or sets its [value]. Handles
+  /// are time fractions and keep the key's shape; `auto` keys are
+  /// recomputed.
+  KeyframeTrack withMovedKey(String id, {int? offsetUs, double? value}) {
+    final i = _indexOf(id);
+    if (i < 0) return this;
+    final keys = List<KeyframePoint>.of(keyframes);
+    var offset = offsetUs ?? keys[i].offsetUs;
+    final lo = i > 0 ? keys[i - 1].offsetUs + 1 : 0;
+    final hi = i + 1 < keys.length ? keys[i + 1].offsetUs - 1 : offset;
+    if (offset > hi) offset = hi;
+    if (offset < lo) offset = lo;
+    keys[i] = keys[i].copyWith(offsetUs: offset, value: value);
+    return KeyframeTrack(enabled: enabled, keyframes: keys)
+        .recomputeAutoTangents();
+  }
+
   /// Adjusts keyframe offsets when a clip's start or duration changes by
   /// `[startDeltaUs, newDurationUs]` relative to the old clip start:
   /// - Shifting the clip head by `startDeltaUs` shifts all keyframe offsets by
   ///   `-startDeltaUs` so keyframes stay locked to the same media frame.
-  /// - If a head or tail trim cuts across an active keyframe segment, bakes
-  ///   the interpolated value at the new boundary (`0` or `newDurationUs`) so
-  ///   the remaining animation curve never jumps.
+  /// - If a head or tail trim cuts across a keyframe segment, a key is placed
+  ///   at the new boundary (`0` or `newDurationUs`) without changing the
+  ///   curve: hold/linear segments keep their interpolation; ease and bezier
+  ///   segments are re-expressed as exact Bezier pieces (see
+  ///   [_withCurvePreservingCuts]), so values on the remaining source frames
+  ///   are unchanged (≤ 1e-9).
   KeyframeTrack trimToRange({
     required int startDeltaUs,
     required int newDurationUs,
@@ -489,59 +1087,50 @@ class KeyframeTrack {
       return this;
     }
     final endInOldUs = startDeltaUs + newDurationUs;
-    final hadBeforeStart = keyframes.first.offsetUs < startDeltaUs;
-    final hadAfterEnd = keyframes.last.offsetUs > endInOldUs;
-    final valAtStart =
-        evaluateAt(startDeltaUs, fallbackValue: fallbackValue);
-    final valAtEnd =
-        evaluateAt(endInOldUs, fallbackValue: fallbackValue);
-
-    KeyframeInterpolation interpAtStart = KeyframeInterpolation.linear;
-    for (final kf in keyframes) {
-      if (kf.offsetUs <= startDeltaUs) {
-        interpAtStart = kf.interpolation;
-      } else {
-        break;
-      }
-    }
+    final headId = '${keyframes.first.id}_head';
+    final tailId = '${keyframes.last.id}_tail';
+    final cuts = <int, String>{startDeltaUs: headId};
+    if (newDurationUs >= 0) cuts.putIfAbsent(endInOldUs, () => tailId);
+    final originalOffsets = {for (final k in keyframes) k.offsetUs};
+    final keys = _withCurvePreservingCuts(cuts);
 
     final surviving = <KeyframePoint>[];
-    for (final kf in keyframes) {
-      final shifted = kf.offsetUs - startDeltaUs;
-      if (shifted >= 0 && shifted <= newDurationUs) {
-        surviving.add(kf.copyWith(offsetUs: shifted));
+    for (final k in keys) {
+      final shifted = k.offsetUs - startDeltaUs;
+      if (shifted < 0 || shifted > newDurationUs) continue;
+      final created = !originalOffsets.contains(k.offsetUs);
+      if (created && k.offsetUs == startDeltaUs) {
+        surviving.add(KeyframePoint(
+          id: k.id,
+          offsetUs: 0,
+          value: k.value,
+          interpolation: k.interpolation,
+          outTangent: k.outTangent,
+        ));
+      } else if (created && k.offsetUs == endInOldUs) {
+        surviving.add(KeyframePoint(
+          id: k.id,
+          offsetUs: newDurationUs,
+          value: k.value,
+          interpolation: keyframes.last.interpolation,
+          inTangent: k.inTangent,
+        ));
+      } else {
+        surviving.add(k.copyWith(offsetUs: shifted));
       }
-    }
-
-    if (hadBeforeStart &&
-        keyframes.last.offsetUs > startDeltaUs &&
-        !surviving.any((k) => k.offsetUs == 0)) {
-      surviving.add(KeyframePoint(
-        id: '${keyframes.first.id}_head',
-        offsetUs: 0,
-        value: valAtStart,
-        interpolation: interpAtStart,
-      ));
-    }
-    if (hadAfterEnd &&
-        keyframes.first.offsetUs < endInOldUs &&
-        newDurationUs >= 0 &&
-        !surviving.any((k) => k.offsetUs == newDurationUs)) {
-      surviving.add(KeyframePoint(
-        id: '${keyframes.last.id}_tail',
-        offsetUs: newDurationUs,
-        value: valAtEnd,
-        interpolation: keyframes.last.interpolation,
-      ));
     }
     if (surviving.isEmpty) {
       surviving.add(KeyframePoint(
         id: keyframes.first.id,
         offsetUs: 0,
-        value: valAtStart,
+        value: _curveValueAt(startDeltaUs),
         interpolation: keyframes.first.interpolation,
       ));
     }
+    // The outermost keys may have lost a neighbour: freeze `auto` handles.
+    surviving[0] = _settledMode(surviving, 0);
+    surviving[surviving.length - 1] =
+        _settledMode(surviving, surviving.length - 1);
     return KeyframeTrack.normalized(enabled: enabled, keyframes: surviving);
   }
 

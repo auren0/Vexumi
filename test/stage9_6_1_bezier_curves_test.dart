@@ -325,7 +325,62 @@ List<({String name, Map<String, dynamic> transform, int durationUs})>
               'rotationDeg': _track([_kf(400000, 15.0, 'bezier')]),
             }),
           ),
+          // Stage 9.6.2: curves produced by the edit operations (exact
+          // pieces with non-1/3 handles, an auxiliary key, auto tangents).
+          (
+            name: 'edit_trim_exact_pieces',
+            durationUs: 530000,
+            transform: _editedTrimTransform(),
+          ),
+          (
+            name: 'edit_insert_auto_handles',
+            durationUs: 1500000,
+            transform: _editedCurveOpsTransform(),
+          ),
         ];
+
+/// Head trim inside an ease_in_out segment and tail trim at s ≈ 0.8 of a
+/// 0.95/0.95-handle segment (needs the auxiliary key), plus a hold/linear
+/// track.
+Map<String, dynamic> _editedTrimTransform() {
+  final base = ClipTransform.fromJson(_transform({
+    'posX': _track([
+      _kf(0, 0.0, 'ease_in_out'),
+      _kf(300000, 1.0, 'bezier', out: [0.95, 0.8]),
+      _kf(900000, -0.5, 'bezier', inT: [0.95, -0.6], out: [0.2, 0.3]),
+      _kf(1400000, 0.4, 'ease_in'),
+      _kf(2000000, 1.2, 'linear'),
+    ]),
+    'rotationDeg': _track([
+      _kf(0, 10.0, 'hold'),
+      _kf(400000, 40.0, 'linear'),
+      _kf(1000000, -20.0, 'linear'),
+    ]),
+  }));
+  return base
+      .trimKeyframesToRange(startDeltaUs: 150000, newDurationUs: 530000)
+      .toJson();
+}
+
+Map<String, dynamic> _editedCurveOpsTransform() {
+  KeyframePoint k(String id, int o, double v, KeyframeInterpolation i,
+          [KeyframeTangentMode? m = KeyframeTangentMode.auto]) =>
+      KeyframePoint(
+          id: id, offsetUs: o, value: v, interpolation: i, tangentMode: m);
+  var t = KeyframeTrack.normalized(keyframes: [
+    k('a', 0, 0.0, KeyframeInterpolation.bezier),
+    k('b', 250000, 1.0, KeyframeInterpolation.bezier),
+    k('c', 600000, 3.0, KeyframeInterpolation.bezier),
+    k('d', 800000, 2.0, KeyframeInterpolation.easeOut),
+    k('e', 1000000, 2.5, KeyframeInterpolation.bezier),
+    k('f', 1500000, -1.0, KeyframeInterpolation.linear, null),
+  ]).recomputeAutoTangents();
+  t = t.insertPreservingCurve(420000, id: 'ins1');
+  t = t.withBezierFromPreset('d');
+  t = t.withHandles('e', outTangent: const KeyframeTangent(0.9, -2.0));
+  t = t.insertPreservingCurve(1300000, id: 'ins2');
+  return ClipTransform(posXTrack: t, rotationTrack: t).toJson();
+}
 
 List<int> _samplesFor(Map<String, dynamic> transform, int durationUs) {
   final set = <int>{-1000, durationUs + 1000};
