@@ -3603,8 +3603,14 @@ class ProjectNotifier extends Notifier<ProjectState> {
     _scheduleAutosave();
   }
 
+  /// Number of timeline syncs requested from the engine (tests and
+  /// performance checks: a keyframe gesture must sync at most once a frame).
+  @visibleForTesting
+  int debugEngineSyncCount = 0;
+
   void _syncEngine() {
     if (!ref.mounted) return;
+    debugEngineSyncCount++;
     final engine = ref.read(engineControllerProvider);
     if (!engine.isNativeReady) return;
     final settings = ref.read(settingsProvider);

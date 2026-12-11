@@ -23,6 +23,7 @@ import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
 import '../common/vexumi_menu_item.dart';
 import '../dialogs/vertical_video_studio.dart';
+import 'graph_editor_panel.dart';
 import 'timeline_auto_scroll.dart';
 
 /// Consistent selection blue across Dark, Light and OLED themes. It is
@@ -120,6 +121,37 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
   String? _dragPreviewTrackId;
   int? _activeSnapLineUs;
   bool _rippleTrimMode = false;
+
+  /// «Graphs» mode (graph editor) instead of the track lanes.
+  bool _graphMode = false;
+
+  /// Horizontal scroll of the graph editor. A separate controller (one
+  /// scroll view each): the old mode's scroll view detaches only after
+  /// layout, so sharing [_hScroll] would attach two views for a frame.
+  ScrollController? _graphScroll;
+
+  /// Switches between the lanes and the graph editor, carrying the
+  /// horizontal scroll position over.
+  void _setGraphMode(bool value) {
+    if (value == _graphMode) return;
+    if (value) {
+      final offset = _hScroll.hasClients ? _hScroll.offset : 0.0;
+      _graphScroll?.dispose();
+      _graphScroll = ScrollController(initialScrollOffset: offset);
+      setState(() => _graphMode = true);
+      return;
+    }
+    final old = _graphScroll;
+    final offset =
+        old != null && old.hasClients ? old.positions.last.pixels : 0.0;
+    setState(() => _graphMode = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_graphScroll == old) _graphScroll = null;
+      old?.dispose();
+      if (!mounted || !_hScroll.hasClients) return;
+      _hScroll.jumpTo(offset.clamp(0.0, _hScroll.position.maxScrollExtent));
+    });
+  }
   bool _independentAvTrimMode = false;
   bool _activeTrimIsHead = false;
   bool _activeTrimIsRipple = false;
@@ -164,6 +196,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
         ?.removeListener(_onPlayheadChangedForPlaybackFollow);
     _autoScrollTicker.dispose();
     _hScroll.dispose();
+    _graphScroll?.dispose();
     _vScrollHeaders.dispose();
     _vScrollLanes.dispose();
     _timelineFocusNode.dispose();
@@ -621,6 +654,27 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                     setState(() => _rippleTrimMode = !_rippleTrimMode),
                 onZoomChanged: playbackNotifier.setZoom,
               ),
+              if (_graphMode)
+                Expanded(
+                  child: LayoutBuilder(builder: (ctx, cons) {
+                    _totalContentWidth = math.max(
+                        cons.maxWidth - headerWidth, contentWidth);
+                    return GraphEditorPanel(
+                      horizontalController: _graphScroll!,
+                      contentWidth: _totalContentWidth,
+                      headerWidth: headerWidth,
+                      rulerHeight: _rulerHeight,
+                      compact: widget.isCompact,
+                      modeSwitch: TimelineModeSwitch(
+                        graphMode: true,
+                        onChanged: _setGraphMode,
+                        isRu: s.isRu,
+                        compact: widget.isCompact,
+                      ),
+                    );
+                  }),
+                )
+              else
               Expanded(
                 child: Row(
                   children: [
@@ -630,7 +684,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                         children: [
                           Container(
                             height: _rulerHeight,
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
                             alignment: Alignment.centerLeft,
                             decoration: BoxDecoration(
                               color: c.surfaceElevated,
@@ -639,13 +693,11 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                                 bottom: BorderSide(color: c.border),
                               ),
                             ),
-                            child: Text(
-                              s.isRu ? 'Дорожки' : 'Tracks',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: c.textSecondary,
-                              ),
+                            child: TimelineModeSwitch(
+                              graphMode: false,
+                              onChanged: _setGraphMode,
+                              isRu: s.isRu,
+                              compact: widget.isCompact,
                             ),
                           ),
                           Expanded(
