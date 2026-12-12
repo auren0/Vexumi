@@ -113,13 +113,16 @@ class GraphEditorStrings {
           'PageUp и PageDown — параметр. H — ручки ключа, затем стрелки меняют ручку (Alt — разорвать).\n'
           '1–6 — тип интерполяции, T — режим касательных. Enter — изменить числами.\n'
           'Insert или K — ключ на плейхеде, Shift+Insert — между ключами. Delete — удалить.\n'
-          'Shift+F10 — меню, F — показать всё, Esc — назад. Ctrl+Z и Ctrl+Y — отмена и повтор.'
+          'Shift+F10 — меню, F — показать всё, плюс и минус — масштаб значений, Esc — назад.\n'
+          'Ctrl+A — все ключи, Ctrl+влево и вправо — плейхед, Ctrl+Z и Ctrl+Y — отмена и повтор.'
       : 'Left and Right: select a key (Shift: extend), Home and End: first and last.\n'
           'Alt+Left and Right: move by a frame, Up and Down: value (Shift ×10).\n'
           'PageUp and PageDown: parameter. H: key handles, then arrows edit the handle (Alt: break).\n'
           '1–6: interpolation, T: tangent mode. Enter: edit numerically.\n'
           'Insert or K: key at playhead, Shift+Insert: between keys. Delete: remove.\n'
-          'Shift+F10: menu, F: fit, Esc: back. Ctrl+Z and Ctrl+Y: undo and redo.';
+          'Shift+F10: menu, F: fit, plus and minus: value zoom, Esc: back.\n'
+          'Ctrl+A: all keys, Ctrl+Left and Right: playhead, Ctrl+Z and Ctrl+Y: undo and redo.';
+  String get close => isRu ? 'Закрыть' : 'Close';
   String canvasLabel(TransformParam p, int count) => isRu
       ? 'График кривой: ${param(p)}, ключей: $count'
       : 'Curve graph: ${param(p)}, keyframes: $count';
@@ -825,6 +828,18 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     if (announce) _announce(_describe(id) ?? '');
   }
 
+  /// Home / End.
+  void _selectEnd({required bool last}) {
+    final clip = _clip;
+    if (clip == null) return;
+    final ks = _trackOf(clip).keyframes;
+    if (ks.isEmpty) {
+      _announce(_s.noKeysTable);
+      return;
+    }
+    selectKey(last ? ks.last.id : ks.first.id);
+  }
+
   /// Previous (-1) or next (+1) key; [extend] grows or shrinks the range.
   void _stepKey(int delta, {bool extend = false}) {
     final clip = _clip;
@@ -929,6 +944,35 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     }
   }
 
+  /// Scales the value axis around the active key (or its middle).
+  void _zoomValues(double factor) {
+    final lo = _vMin;
+    final hi = _vMax;
+    final clip = _clip;
+    if (lo == null || hi == null || clip == null) return;
+    final anchor = _trackOf(clip)
+            .keyframes
+            .where((k) => k.id == activeKeyId)
+            .firstOrNull
+            ?.value ??
+        (lo + hi) / 2;
+    setState(() {
+      _vMin = anchor - (anchor - lo) * factor;
+      _vMax = anchor + (hi - anchor) * factor;
+    });
+  }
+
+  void _selectAll() {
+    final clip = _clip;
+    if (clip == null) return;
+    final ks = _trackOf(clip).keyframes;
+    setState(() {
+      _selected = {for (final k in ks) k.id};
+      _handleOut = null;
+    });
+    _announce(_s.selectedCount(ks.length));
+  }
+
   // ------------------------------------------------------------- editing
 
   /// Applies [edit] to the clip as one Undo step (through the gesture API,
@@ -942,7 +986,15 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       _announce(_s.locked);
       return null;
     }
-    _notifier.updateKeyframeGesture(edit(_clip!));
+    final current = _clip!;
+    final next = edit(current);
+    // Clips have no value equality: without this an edit at a limit would
+    // leave an empty Undo step.
+    if (next.transform == current.transform) {
+      _notifier.cancelKeyframeGesture();
+      return false;
+    }
+    _notifier.updateKeyframeGesture(next);
     return _notifier.commitKeyframeGesture(description: description);
   }
 
@@ -1619,9 +1671,9 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     if (digit >= 0) {
       action = () => setInterpolation(KeyframeInterpolation.values[digit]);
     } else if (key == LogicalKeyboardKey.home) {
-      action = () => _stepKey(-1 << 30);
+      action = () => _selectEnd(last: false);
     } else if (key == LogicalKeyboardKey.end) {
-      action = () => _stepKey(1 << 30);
+      action = () => _selectEnd(last: true);
     } else if (key == LogicalKeyboardKey.pageUp ||
         key == LogicalKeyboardKey.pageDown) {
       final step = key == LogicalKeyboardKey.pageUp ? -1 : 1;
@@ -1636,6 +1688,13 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       action = _cycleTangentMode;
     } else if (key == LogicalKeyboardKey.keyF) {
       action = fitView;
+    } else if (key == LogicalKeyboardKey.equal ||
+        key == LogicalKeyboardKey.add ||
+        key == LogicalKeyboardKey.numpadAdd) {
+      action = () => _zoomValues(1 / 1.15);
+    } else if (key == LogicalKeyboardKey.minus ||
+        key == LogicalKeyboardKey.numpadSubtract) {
+      action = () => _zoomValues(1.15);
     } else if (key == LogicalKeyboardKey.contextMenu ||
         (key == LogicalKeyboardKey.f10 && shift)) {
       action = _showKeyMenu;
@@ -1668,6 +1727,8 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       action = () => _history(kb.isShiftPressed);
     } else if (ctrl && key == LogicalKeyboardKey.keyY) {
       action = () => _history(true);
+    } else if (ctrl && key == LogicalKeyboardKey.keyA) {
+      action = _selectAll;
     } else if (!ctrl &&
         (key == LogicalKeyboardKey.delete ||
             key == LogicalKeyboardKey.backspace)) {
@@ -2419,15 +2480,23 @@ class _GraphToolbar extends StatelessWidget {
                 () => onTableMode(false)),
             chip('graph_view_table', s.viewTable, tableMode,
                 () => onTableMode(true)),
-            Tooltip(
-              key: const ValueKey('graph_keyboard_help'),
-              message: s.keyboardHelp,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Icon(FluentIcons.keyboard_20_regular,
-                    size: 15,
-                    color: c.textSecondary,
-                    semanticLabel: s.keyboard),
+            icon(
+              'graph_keyboard_help',
+              FluentIcons.keyboard_20_regular,
+              s.keyboard,
+              () => showDialog<void>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text(s.keyboard),
+                  content: SingleChildScrollView(child: Text(s.keyboardHelp)),
+                  actions: [
+                    TextButton(
+                      autofocus: true,
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: Text(s.close),
+                    ),
+                  ],
+                ),
               ),
             ),
             const VerticalDivider(width: 14, indent: 7, endIndent: 7),
