@@ -790,8 +790,10 @@ void main() {
       expect(h.data('graph_row_time_b').label, contains('Время, с'));
       expect(h.data('graph_row_interp_b').label, contains('Интерполяция'));
       expect(h.data('graph_row_interp_b').label, contains('ключ 2 из 5'));
-      expect(find.bySemanticsLabel('Удалить ключ, ключ 2 из 5'),
-          findsOneWidget);
+      // Named once: Windows joins label and tooltip.
+      final delete = h.data('graph_row_delete_b');
+      expect(delete.tooltip, 'Удалить ключ, ключ 2 из 5');
+      expect(delete.label, isEmpty);
 
       h.proj.toggleTrackLock('v1');
       await t.pump();

@@ -785,8 +785,20 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     });
   }
 
-  void _announce(String text) {
-    if (mounted) setState(() => _announcement = text);
+  /// Puts [text] into the live region. The Windows embedder of Flutter raises
+  /// no live-region events, so there the text is also sent as an announcement
+  /// (only when assistive technology is attached). [speak] is off when focus
+  /// moves to a node or field that is read out anyway.
+  void _announce(String text, {bool speak = true}) {
+    if (!mounted) return;
+    setState(() => _announcement = text);
+    if (speak &&
+        text.isNotEmpty &&
+        defaultTargetPlatform == TargetPlatform.windows &&
+        SemanticsBinding.instance.semanticsEnabled) {
+      SemanticsService.sendAnnouncement(
+          View.of(context), text, Directionality.of(context));
+    }
   }
 
   /// «Parameter, key i of n: time; value; type» of key [id].
@@ -825,7 +837,7 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       _statusOverride = null;
     });
     _ensureVisible(id);
-    if (announce) _announce(_describe(id) ?? '');
+    if (announce) _announce(_describe(id) ?? '', speak: false);
   }
 
   /// Home / End.
@@ -1198,8 +1210,8 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       _activeId = id;
       _handleOut = next;
     });
-    _announce(
-        (next == null ? _describe(id) : _describeHandle(id, next)) ?? '');
+    _announce((next == null ? _describe(id) : _describeHandle(id, next)) ?? '',
+        speak: false);
   }
 
   /// Applies the numeric changes of the dialog or the table to key [id].
@@ -1621,7 +1633,7 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       }
       if (_handleOut != null) {
         setState(() => _handleOut = null);
-        _announce(_describe(activeKeyId) ?? '');
+        _announce(_describe(activeKeyId) ?? '', speak: false);
         return KeyEventResult.handled;
       }
       if (_selected.isNotEmpty) {
@@ -2122,12 +2134,17 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  clip == null ? '' : _status(s, clip, track, locked),
-                  key: const ValueKey('graph_status'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11, color: c.textSecondary),
+                // Own node: otherwise the text becomes the name of the whole
+                // timeline panel.
+                child: Semantics(
+                  container: true,
+                  child: Text(
+                    clip == null ? '' : _status(s, clip, track, locked),
+                    key: const ValueKey('graph_status'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: c.textSecondary),
+                  ),
                 ),
               ),
               // Results of actions, read out by screen readers. Changes only
@@ -2150,7 +2167,11 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       skipTraversal: true,
       includeSemantics: false,
       onKeyEvent: _onPanelKey,
-      child: Row(children: [left, Expanded(child: right)]),
+      // Without the groups Tab alternates between parameter list and rows.
+      child: Row(children: [
+        FocusTraversalGroup(child: left),
+        Expanded(child: FocusTraversalGroup(child: right)),
+      ]),
     );
   }
 
@@ -2213,7 +2234,7 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
             onTap: () {
               select();
               _focus.requestFocus();
-              _announce(_describeHandle(id, out) ?? '');
+              _announce(_describeHandle(id, out) ?? '', speak: false);
             },
             onIncrease: editable ? () => change(steps: 1) : null,
             onDecrease: editable ? () => change(steps: -1) : null,
@@ -2461,8 +2482,7 @@ class _GraphToolbar extends StatelessWidget {
           iconSize: 16,
           tooltip: tip,
           onPressed: onTap,
-          icon: Icon(data,
-              color: onTap == null ? null : color, semanticLabel: tip),
+          icon: Icon(data, color: onTap == null ? null : color),
         );
 
     return Container(

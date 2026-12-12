@@ -242,6 +242,9 @@ class _KeyRowState extends State<_KeyRow> {
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               ),
+              // The default would drop focus out of the editor, and with it
+              // every shortcut.
+              onEditingComplete: () {},
               onSubmitted: (_) => commit(),
             ),
           ),
@@ -281,9 +284,9 @@ class _KeyRowState extends State<_KeyRow> {
           key: ValueKey('graph_row_${name}_${k.id}'),
           visualDensity: const VisualDensity(horizontal: -3, vertical: -3),
           iconSize: 16,
-          tooltip: label,
+          tooltip: '$label, $number',
           onPressed: onTap,
-          icon: Icon(icon, semanticLabel: '$label, $number'),
+          icon: Icon(icon),
         );
 
     return Semantics(
