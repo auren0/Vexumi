@@ -14,7 +14,7 @@ Windows-видеоредактор. Flutter/Dart + Riverpod, SQLite (`sqlite3`),
 ## Постоянные правила
 - Не переписывать архитектуру; не создавать второй механизм публикации — только существующие адаптеры.
 - Не менять форматы сериализации (`schemaVersion: 1`) и публичные интерфейсы без необходимости.
-- Перед значительными изменениями — резервная копия затронутых файлов вне проекта в `C:\Users\auren\Documents\Vexumi-Backups\vexumi-before-stage-<N>-<timestamp>` с манифестом SHA-256. Git в проекте нет — не инициализировать без разрешения.
+- Проект в git, он служит резервной копией (копии файлов вне проекта не нужны); работать в ветке этапа, пушить только после подтверждения.
 - Не удалять пользовательские проекты, видео, черновики, шаблоны, SQLite.
 - Не вызывать `ensureSemantics()` раньше подключения Windows Accessibility Bridge; не отключать доступность.
 - Без Windows Service, скрытых процессов, wake timers без отдельного согласования.
@@ -23,6 +23,9 @@ Windows-видеоредактор. Flutter/Dart + Riverpod, SQLite (`sqlite3`),
 
 ## Проверки
 Системный Flutter 3.50.1 несовместим с проектом. Проверки — только на `C:\Users\auren\Documents\Dev\flutter-3.47.9\bin\flutter` (локальный клон тега 3.47.9, Engine 89c39edfdf).
+- Новая машина: включить режим разработчика Windows (без симлинков плагины не собираются) и запустить `scripts/fetch_deps.ps1` (FFmpeg, nlohmann/json).
+- Перед `flutter test` собрать движок в `native/vexumi_engine/build` (тесты грузят DLL оттуда):
+  `cmake -S native/vexumi_engine -B native/vexumi_engine/build`, затем `cmake --build native/vexumi_engine/build --config Release`.
 ```
 flutter analyze
 flutter test

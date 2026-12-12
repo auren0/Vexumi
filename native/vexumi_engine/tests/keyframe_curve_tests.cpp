@@ -94,13 +94,28 @@ double de_casteljau(double p0, double p1, double p2, double p3, double s) {
   return d + (e - d) * s;
 }
 
+// VEXUMI_KEYFRAME_FIXTURE when set and not empty, else the built-in path.
+std::string fixture_path() {
+  std::string path;
+#ifdef _WIN32
+  char* value = nullptr;
+  size_t size = 0;
+  if (_dupenv_s(&value, &size, "VEXUMI_KEYFRAME_FIXTURE") == 0 &&
+      value != nullptr) {
+    path = value;
+  }
+  std::free(value);
+#else
+  if (const char* value = std::getenv("VEXUMI_KEYFRAME_FIXTURE")) path = value;
+#endif
+  return path.empty() ? VEXUMI_KEYFRAME_FIXTURE_PATH : path;
+}
+
 }  // namespace
 
 int run_keyframe_curve_tests() {
-  const char* env_path = std::getenv("VEXUMI_KEYFRAME_FIXTURE");
-  const std::string path =
-      env_path != nullptr && *env_path != '\0' ? env_path
-                                               : VEXUMI_KEYFRAME_FIXTURE_PATH;
+  const std::string path = fixture_path();
+
   std::ifstream in(path, std::ios::binary);
   KF_CHECK(in.good(), "open keyframe golden fixture " << path);
   std::stringstream buf;

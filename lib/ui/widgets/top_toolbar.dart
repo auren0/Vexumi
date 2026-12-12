@@ -64,7 +64,8 @@ class TopToolbar extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final projState = ref.watch(projectProvider);
+    final projState = ref.watch(projectProvider.select(
+        ref.read(projectProvider.notifier).settledState));
     final settings = ref.watch(settingsProvider);
     final s = AppStrings(settings.language);
     final proj = projState.project;

@@ -52,7 +52,11 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
     final s = AppStrings(lang);
     final selectedId =
         ref.watch(playbackProvider.select((st) => st.selectedClipId));
-    final project = ref.watch(projectProvider).project;
+    // Values follow a key drag when it ends (see settledState).
+    final project = ref
+        .watch(projectProvider
+            .select(ref.read(projectProvider.notifier).settledState))
+        .project;
     final clip = project.clipById(selectedId);
     final notifier = ref.read(projectProvider.notifier);
     final c = VexumiColors.of(context);
@@ -1249,10 +1253,9 @@ class _KeyframedSliderRow extends StatelessWidget {
                     spacing: 3,
                     runSpacing: 2,
                     children: [
-                      // Bezier is chosen in the graph editor (stage 9.6.2+),
-                      // where presets are converted to exact handles.
-                      for (final interp in KeyframeInterpolation.values.where(
-                          (i) => i != KeyframeInterpolation.bezier))
+                      // Bezier converts the preset to exact handles, so the
+                      // curve does not jump (setKeyframeInterpolation).
+                      for (final interp in KeyframeInterpolation.values)
                         InkWell(
                           borderRadius: BorderRadius.circular(4),
                           onTap: () => onSelectInterpolation(interp),
