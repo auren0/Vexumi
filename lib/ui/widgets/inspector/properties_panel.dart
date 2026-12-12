@@ -52,7 +52,11 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
     final s = AppStrings(lang);
     final selectedId =
         ref.watch(playbackProvider.select((st) => st.selectedClipId));
-    final project = ref.watch(projectProvider).project;
+    // Values follow a key drag when it ends (see settledState).
+    final project = ref
+        .watch(projectProvider
+            .select(ref.read(projectProvider.notifier).settledState))
+        .project;
     final clip = project.clipById(selectedId);
     final notifier = ref.read(projectProvider.notifier);
     final c = VexumiColors.of(context);
