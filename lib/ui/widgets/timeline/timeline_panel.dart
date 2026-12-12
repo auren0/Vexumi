@@ -580,7 +580,8 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
 
   @override
   Widget build(BuildContext context) {
-    final projState = ref.watch(projectProvider);
+    final projState = ref.watch(projectProvider.select(
+        ref.read(projectProvider.notifier).settledState));
     final project = projState.project;
     final selectedClipIds =
         ref.watch(playbackProvider.select((st) => st.selectedClipIds));

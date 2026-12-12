@@ -206,6 +206,35 @@ void main() {
     await t.pump();
     expect(keys().last.value, greaterThan(0.4));
   });
+  testWidgets('a key drag rebuilds the graph, not the timeline around it',
+      (t) async {
+    final (container, _) = await _pump(t);
+    final notifier = container.read(projectProvider.notifier);
+    final rebuilt = <Type>[];
+    Future<void> step(double value) async {
+      final clip = container.read(projectProvider).project.clipById('c1')!;
+      notifier.updateKeyframeGesture(clip.copyWith(
+          transform: clip.transform.copyWith(
+              posXTrack: KeyframeTrack(keyframes: [
+        clip.transform.posXTrack.keyframes.first,
+        clip.transform.posXTrack.keyframes.last.copyWith(value: value),
+      ]))));
+      await t.pump();
+    }
+
+    expect(notifier.beginKeyframeGesture('c1'), isTrue);
+    debugOnRebuildDirtyWidget = (e, _) => rebuilt.add(e.widget.runtimeType);
+    addTearDown(() => debugOnRebuildDirtyWidget = null);
+    await step(0.5);
+    await step(0.6);
+    expect(rebuilt, contains(GraphEditorPanel));
+    expect(rebuilt, isNot(contains(TimelinePanel)));
+    rebuilt.clear();
+    notifier.commitKeyframeGesture();
+    await t.pump();
+    debugOnRebuildDirtyWidget = null;
+    expect(rebuilt, contains(TimelinePanel));
+  });
   test('a project saved before stage 9.6 is read and written unchanged', () {
     // Field set of the 9.1 format: no tangents, no bezier.
     const keys = [

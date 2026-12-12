@@ -3085,7 +3085,23 @@ class ProjectNotifier extends Notifier<ProjectState> {
     final clip = _editableClip(clipId);
     if (clip == null) return false;
     _gestureBefore = clip;
+    _gestureSettled = state;
     return true;
+  }
+
+  ProjectState? _gestureSettled;
+
+  /// [current] for panels that show nothing a keyframe drag changes: while a
+  /// drag runs they get the state from before it, so they are not rebuilt on
+  /// every step (too slow for a frame on a project with ~200 clips).
+  ProjectState settledState(ProjectState current) {
+    final settled = _gestureSettled;
+    if (_gestureBefore == null ||
+        settled == null ||
+        settled.project.id != current.project.id) {
+      return current;
+    }
+    return settled;
   }
 
   /// Shows [updated] (same clip as the gesture) without history. The
@@ -3112,6 +3128,8 @@ class ProjectNotifier extends Notifier<ProjectState> {
     final current = state.project.clipById(before.id);
     if (current == null || current == before) {
       if (hadPendingSync) _syncEngine();
+      // Panels held back during the drag catch up.
+      state = state.copyWith();
       return false;
     }
     commitClipUpdate(before, current,

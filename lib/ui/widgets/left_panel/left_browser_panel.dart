@@ -74,7 +74,8 @@ class _LeftBrowserPanelState extends ConsumerState<LeftBrowserPanel> {
   Widget build(BuildContext context) {
     final lang = ref.watch(settingsProvider).language;
     final s = AppStrings(lang);
-    final projState = ref.watch(projectProvider);
+    final projState = ref.watch(projectProvider.select(
+        ref.read(projectProvider.notifier).settledState));
     final windowDrop = ref.watch(windowDropProvider);
     final c = VexumiColors.of(context);
 
@@ -452,7 +453,11 @@ class _LeftBrowserPanelState extends ConsumerState<LeftBrowserPanel> {
 
   Widget _buildTransitionsTab(AppStrings s, VexumiPalette c) {
     final selectedId = ref.watch(playbackProvider).selectedClipId;
-    final clip = ref.watch(projectProvider).project.clipById(selectedId);
+    final clip = ref
+        .watch(projectProvider
+            .select(ref.read(projectProvider.notifier).settledState))
+        .project
+        .clipById(selectedId);
 
     void setTransition(bool isIn, TransitionKind kind) {
       if (clip == null) return;
