@@ -185,6 +185,27 @@ void main() {
     expect(_focusedFieldKey(), const ValueKey('graph_row_time_b'));
   });
 
+  testWidgets('a toolbar click keeps keyboard editing in the graph', (t) async {
+    final (container, state) = await _pump(t);
+    List<KeyframePoint> keys() => container
+        .read(projectProvider)
+        .project
+        .clipById('c1')!
+        .transform
+        .posXTrack
+        .keyframes;
+    await t.tapAt(t.getTopLeft(find.byKey(const ValueKey('graph_canvas'))) +
+        const Offset(300, 10));
+    await t.pump(const Duration(milliseconds: 400));
+    state.selectKey('b');
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('graph_interp_hold')));
+    await t.pump();
+    expect(keys().last.interpolation, KeyframeInterpolation.hold);
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await t.pump();
+    expect(keys().last.value, greaterThan(0.4));
+  });
   test('a project saved before stage 9.6 is read and written unchanged', () {
     // Field set of the 9.1 format: no tangents, no bezier.
     const keys = [

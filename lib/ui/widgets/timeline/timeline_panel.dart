@@ -566,6 +566,18 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
     return (targetTrackId, snappedUs);
   }
 
+  /// Takes the keyboard focus for timeline shortcuts. Focus inside the graph
+  /// editor stays, so that a toolbar click does not end keyboard editing; a
+  /// text field there is still left, which commits its value.
+  void _takeFocusOnPointerDown() {
+    final focused = FocusManager.instance.primaryFocus?.context;
+    final inGraph =
+        focused?.findAncestorWidgetOfExactType<GraphEditorPanel>() != null;
+    final typing =
+        focused?.findAncestorWidgetOfExactType<EditableText>() != null;
+    if (!inGraph || typing) _timelineFocusNode.requestFocus();
+  }
+
   @override
   Widget build(BuildContext context) {
     final projState = ref.watch(projectProvider);
@@ -611,7 +623,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
       focusNode: _timelineFocusNode,
       onFocusChange: playbackNotifier.setTimelineFocused,
       child: Listener(
-        onPointerDown: (_) => _timelineFocusNode.requestFocus(),
+        onPointerDown: (_) => _takeFocusOnPointerDown(),
         child: Material(
       color: c.surface,
       child: Stack(
