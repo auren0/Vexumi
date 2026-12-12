@@ -6,8 +6,10 @@
 // API (one gesture = one Undo step, Esc rolls back, engine sync at most once
 // per frame); toolbar/menu actions on several keys are one Undo step too.
 //
-// Geometry and hit testing live in [GraphEditorLayout], so per-key
-// Semantics nodes and the key table (stage 9.6.4) can reuse them.
+// Geometry and hit testing live in [GraphEditorLayout]. Accessibility
+// (stage 9.6.4): one Semantics node per key and per drawn handle over the
+// canvas, full keyboard control, the key table (graph_key_table.dart) and a
+// live region announcing results.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -15,6 +17,7 @@ import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -26,6 +29,7 @@ import '../../../state/playback_provider.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
 import '../common/vexumi_menu_item.dart';
+import 'graph_key_table.dart';
 
 /// The six animatable transform tracks, in display order.
 const List<TransformParam> kGraphParams = [
@@ -98,6 +102,115 @@ class GraphEditorStrings {
       isRu ? 'ключ $index из $count' : 'key $index of $count';
   String selectedCount(int n) => isRu ? 'выбрано: $n' : '$n selected';
 
+  // ----------------------------------- stage 9.6.4: keyboard and semantics
+
+  String get viewGraph => isRu ? 'График' : 'Graph';
+  String get viewTable => isRu ? 'Таблица' : 'Table';
+  String get keyboard => isRu ? 'Клавиатура' : 'Keyboard';
+  String get keyboardHelp => isRu
+      ? 'Стрелки влево и вправо — выбор ключа (Shift — добавить), Home и End — первый и последний.\n'
+          'Alt+влево и вправо — сдвиг на кадр, вверх и вниз — значение (с Shift ×10).\n'
+          'PageUp и PageDown — параметр. H — ручки ключа, затем стрелки меняют ручку (Alt — разорвать).\n'
+          '1–6 — тип интерполяции, T — режим касательных. Enter — изменить числами.\n'
+          'Insert или K — ключ на плейхеде, Shift+Insert — между ключами. Delete — удалить.\n'
+          'Shift+F10 — меню, F — показать всё, Esc — назад. Ctrl+Z и Ctrl+Y — отмена и повтор.'
+      : 'Left and Right: select a key (Shift: extend), Home and End: first and last.\n'
+          'Alt+Left and Right: move by a frame, Up and Down: value (Shift ×10).\n'
+          'PageUp and PageDown: parameter. H: key handles, then arrows edit the handle (Alt: break).\n'
+          '1–6: interpolation, T: tangent mode. Enter: edit numerically.\n'
+          'Insert or K: key at playhead, Shift+Insert: between keys. Delete: remove.\n'
+          'Shift+F10: menu, F: fit, Esc: back. Ctrl+Z and Ctrl+Y: undo and redo.';
+  String canvasLabel(TransformParam p, int count) => isRu
+      ? 'График кривой: ${param(p)}, ключей: $count'
+      : 'Curve graph: ${param(p)}, keyframes: $count';
+  String keyLabel(TransformParam p, int index, int count, bool auxiliary) =>
+      '${param(p)}, ${keyOf(index, count)}'
+      '${auxiliary ? ', $auxLegend' : ''}';
+  String keyValue(TransformParam p, KeyframePoint k) => [
+        '${seconds(k.offsetUs)}; ${value(p, k.value)}; '
+            '${interp(k.interpolation)}',
+        if (k.tangentMode != null) tangentMode(k.tangentMode!),
+      ].join(', ');
+  String handleLabel(TransformParam p, int index, int count, bool out) {
+    final side = out
+        ? (isRu ? 'исходящая ручка' : 'out handle')
+        : (isRu ? 'входящая ручка' : 'in handle');
+    return '${param(p)}, ${keyOf(index, count)}, $side';
+  }
+
+  /// Handle as its time share of the segment and the value it pulls to.
+  String handleValue(TransformParam p, double keyValue, KeyframeTangent h) {
+    final time = (h.x * 100).round();
+    final to = value(p, keyValue + h.y);
+    return isRu
+        ? 'длина $time % сегмента; значение $to'
+        : 'length $time % of segment; value $to';
+  }
+
+  String get edit => isRu ? 'Изменить…' : 'Edit…';
+  String get deleteKey => isRu ? 'Удалить ключ' : 'Delete keyframe';
+  String get chooseInterpolation =>
+      isRu ? 'Тип интерполяции…' : 'Interpolation type…';
+  String get moveEarlier =>
+      isRu ? 'Сдвинуть на кадр раньше' : 'Move one frame earlier';
+  String get moveLater =>
+      isRu ? 'Сдвинуть на кадр позже' : 'Move one frame later';
+  String get handleShorter => isRu ? 'Укоротить ручку' : 'Shorten handle';
+  String get handleLonger => isRu ? 'Удлинить ручку' : 'Lengthen handle';
+  String get insertAfter =>
+      isRu ? 'Вставить ключ после' : 'Insert keyframe after';
+  String get timeField => isRu ? 'Время, с' : 'Time, s';
+  String valueField(TransformParam p) {
+    final unit = switch (p) {
+      TransformParam.scale ||
+      TransformParam.scaleX ||
+      TransformParam.scaleY ||
+      TransformParam.opacity =>
+        ', %',
+      TransformParam.rotationDeg => ', °',
+      _ => '',
+    };
+    return isRu ? 'Значение$unit' : 'Value$unit';
+  }
+
+  String handleTimeField(bool out) => out
+      ? (isRu ? 'Исходящая ручка: длина, %' : 'Out handle: length, %')
+      : (isRu ? 'Входящая ручка: длина, %' : 'In handle: length, %');
+  String handleValueField(bool out) => out
+      ? (isRu ? 'Исходящая ручка: смещение значения' : 'Out handle: value offset')
+      : (isRu ? 'Входящая ручка: смещение значения' : 'In handle: value offset');
+  String get noMode => isRu ? 'Не задан' : 'Not set';
+  String get apply => isRu ? 'Применить' : 'Apply';
+  String get cancel => isRu ? 'Отмена' : 'Cancel';
+  String get invalidNumber => isRu ? 'Введите число' : 'Enter a number';
+  String get noKeysTable => isRu
+      ? 'Нет ключей. Добавьте ключ: Insert или кнопка «+».'
+      : 'No keyframes. Add one with Insert or the “+” button.';
+
+  // Live region announcements.
+  String added(String key) => isRu ? 'Добавлен. $key' : 'Added. $key';
+  String deleted(int n) =>
+      isRu ? 'Удалено ключей: $n' : 'Keyframes deleted: $n';
+  String changed(String key) => isRu ? 'Изменено. $key' : 'Changed. $key';
+  String changedCount(int n) =>
+      isRu ? 'Изменено ключей: $n' : 'Keyframes changed: $n';
+  String get unchanged => isRu
+      ? 'Без изменений: достигнут предел или значение уже задано.'
+      : 'Unchanged: limit reached or value already set.';
+  String get noSelection => isRu
+      ? 'Ключ не выбран. Стрелки влево и вправо выбирают ключ.'
+      : 'No keyframe selected. Left and Right select one.';
+  String get noHandles => isRu
+      ? 'У ключа нет ручек: задайте тип «Безье» (клавиша 6).'
+      : 'This key has no handles: set the Bezier type (key 6).';
+  String get undone => isRu ? 'Отменено' : 'Undone';
+  String get redone => isRu ? 'Повторено' : 'Redone';
+  String get nothingToUndo => isRu ? 'Нечего отменять' : 'Nothing to undo';
+  String get nothingToRedo => isRu ? 'Нечего повторять' : 'Nothing to redo';
+  String parameterShown(TransformParam p, int count) => isRu
+      ? 'Параметр: ${param(p)}, ключей: $count'
+      : 'Parameter: ${param(p)}, keyframes: $count';
+
   String param(TransformParam p) => switch (p) {
         TransformParam.posX => isRu ? 'Позиция X' : 'Position X',
         TransformParam.posY => isRu ? 'Позиция Y' : 'Position Y',
@@ -169,43 +282,49 @@ class TimelineModeSwitch extends StatelessWidget {
     final c = VexumiColors.of(context);
     Widget chip(bool graph, IconData icon, String label, String tip) {
       final active = graph == graphMode;
-      return Semantics(
-        button: true,
-        selected: active,
-        label: label,
-        excludeSemantics: true,
-        child: Tooltip(
-          message: tip,
-          child: InkWell(
-            key: ValueKey(graph ? 'timeline_mode_graph' : 'timeline_mode_edit'),
-            borderRadius: BorderRadius.circular(5),
-            onTap: active ? null : () => onChanged(graph),
-            child: Container(
-              padding: EdgeInsets.symmetric(
-                  horizontal: compact ? 6 : 7, vertical: 3),
-              decoration: BoxDecoration(
-                color: active ? c.primaryMuted : Colors.transparent,
-                borderRadius: BorderRadius.circular(5),
-                border: Border.all(
-                    color: active ? c.primary : c.borderSubtle, width: 1),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(icon,
-                      size: 14, color: active ? c.primary : c.textSecondary),
-                  if (!compact) ...[
-                    const SizedBox(width: 4),
-                    Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                        color: active ? c.primary : c.textSecondary,
-                      ),
-                    ),
-                  ],
-                ],
+      return MergeSemantics(
+        child: Semantics(
+          button: true,
+          selected: active,
+          label: label,
+          child: Tooltip(
+            message: tip,
+            child: InkWell(
+              key: ValueKey(
+                  graph ? 'timeline_mode_graph' : 'timeline_mode_edit'),
+              borderRadius: BorderRadius.circular(5),
+              onTap: active ? null : () => onChanged(graph),
+              child: ExcludeSemantics(
+                child: Container(
+                  padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 6 : 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: active ? c.primaryMuted : Colors.transparent,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                        color: active ? c.primary : c.borderSubtle, width: 1),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(icon,
+                          size: 14,
+                          color: active ? c.primary : c.textSecondary),
+                      if (!compact) ...[
+                        const SizedBox(width: 4),
+                        Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight:
+                                active ? FontWeight.w700 : FontWeight.w500,
+                            color: active ? c.primary : c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -230,16 +349,35 @@ class TimelineModeSwitch extends StatelessWidget {
   }
 }
 
+/// WCAG contrast ratio of two opaque colours.
+double graphContrast(Color a, Color b) {
+  final la = a.computeLuminance();
+  final lb = b.computeLuminance();
+  return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05);
+}
+
 /// Curve colour and marker shape (index into [_GraphMarker]) of a parameter;
-/// the shape keeps parameters apart without relying on colour.
-Color graphParamColor(VexumiPalette c, TransformParam p) => switch (p) {
-      TransformParam.posX => c.primary,
-      TransformParam.posY => c.success,
-      TransformParam.scale || TransformParam.scaleX => c.warning,
-      TransformParam.scaleY => c.secondary,
-      TransformParam.rotationDeg => c.danger,
-      TransformParam.opacity => c.textPrimary,
-    };
+/// the shape keeps parameters apart without relying on colour. A theme colour
+/// below 3:1 on the graph background is moved towards the text colour.
+Color graphParamColor(VexumiPalette c, TransformParam p) {
+  final base = switch (p) {
+    TransformParam.posX => c.primary,
+    TransformParam.posY => c.success,
+    TransformParam.scale || TransformParam.scaleX => c.warning,
+    TransformParam.scaleY => c.secondary,
+    TransformParam.rotationDeg => c.danger,
+    TransformParam.opacity => c.textPrimary,
+  };
+  var color = base;
+  for (var t = 0.1;
+      t <= 1.0 &&
+          (graphContrast(color, c.background) < 3 ||
+              graphContrast(color, c.surface) < 3);
+      t += 0.1) {
+    color = Color.lerp(base, c.textPrimary, t)!;
+  }
+  return color;
+}
 
 int _markerOf(TransformParam p) => kGraphParams.indexOf(p).clamp(0, 5);
 
@@ -535,15 +673,36 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
   Duration? _lastEmptyDownAt;
   Offset? _lastEmptyDownPos;
   GraphEditorLayout? _layout;
+  final GlobalKey _canvasBoxKey = GlobalKey();
 
-  /// Currently shown parameter (tests, stage 9.6.4).
+  /// Keyboard cursor inside the selection.
+  String? _activeId;
+
+  /// Focused handle of the active key (`true`: out); `null`: the key itself.
+  bool? _handleOut;
+  bool _tableMode = false;
+  String _announcement = '';
+
+  /// Currently shown parameter.
   TransformParam get parameter => _param;
 
-  /// Selected key ids of the shown track (tests, stage 9.6.4).
+  /// Selected key ids of the shown track.
   Set<String> get selectedKeyIds => Set.unmodifiable(_selected);
 
-  /// Layout of the last frame (tests, stage 9.6.4 Semantics nodes).
+  /// Layout of the last frame.
   GraphEditorLayout? get layout => _layout;
+
+  /// Key the keyboard acts on.
+  String? get activeKeyId {
+    if (_activeId != null && _selected.contains(_activeId)) return _activeId;
+    return _selected.length == 1 ? _selected.first : null;
+  }
+
+  bool? get activeHandleOut => _handleOut;
+  bool get tableMode => _tableMode;
+
+  /// Last text given to the live region.
+  String get announcement => _announcement;
 
   @override
   void initState() {
@@ -603,8 +762,110 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     setState(() {
       _param = p;
       _selected = {};
+      _activeId = null;
+      _handleOut = null;
       _vMin = _vMax = null;
     });
+    final clip = _clip;
+    if (clip != null) {
+      _announce(_s.parameterShown(p, _trackOf(clip).keyframes.length));
+    }
+  }
+
+  void setTableMode(bool value) {
+    if (value == _tableMode) return;
+    setState(() {
+      _tableMode = value;
+      _handleOut = null;
+      _hoverKeyId = null;
+      _layout = null;
+    });
+  }
+
+  void _announce(String text) {
+    if (mounted) setState(() => _announcement = text);
+  }
+
+  /// «Parameter, key i of n: time; value; type» of key [id].
+  String? _describe(String? id) {
+    final clip = _clip;
+    if (clip == null || id == null) return null;
+    final s = _s;
+    final ks = _trackOf(clip).keyframes;
+    final i = ks.indexWhere((k) => k.id == id);
+    if (i < 0) return null;
+    return '${s.keyLabel(_param, i + 1, ks.length, isAuxiliaryKeyframe(ks[i]))}'
+        ': ${s.keyValue(_param, ks[i])}';
+  }
+
+  String? _describeHandle(String id, bool out) {
+    final clip = _clip;
+    if (clip == null) return null;
+    final s = _s;
+    final ks = _trackOf(clip).keyframes;
+    final i = ks.indexWhere((k) => k.id == id);
+    if (i < 0) return null;
+    final h = GraphEditorLayout.effectiveHandle(ks, i, out);
+    if (h == null) return null;
+    return '${s.handleLabel(_param, i + 1, ks.length, out)}'
+        ': ${s.handleValue(_param, ks[i].value, h)}';
+  }
+
+  // ----------------------------------------------------------- selection
+
+  /// Makes [id] the active key; [extend] keeps the rest of the selection.
+  void selectKey(String id, {bool extend = false, bool announce = true}) {
+    setState(() {
+      _selected = extend ? {..._selected, id} : {id};
+      _activeId = id;
+      _handleOut = null;
+      _statusOverride = null;
+    });
+    _ensureVisible(id);
+    if (announce) _announce(_describe(id) ?? '');
+  }
+
+  /// Previous (-1) or next (+1) key; [extend] grows or shrinks the range.
+  void _stepKey(int delta, {bool extend = false}) {
+    final clip = _clip;
+    if (clip == null) return;
+    final ks = _trackOf(clip).keyframes;
+    if (ks.isEmpty) {
+      _announce(_s.noKeysTable);
+      return;
+    }
+    final current = activeKeyId;
+    final i = ks.indexWhere((k) => k.id == current);
+    final next = i < 0
+        ? (delta > 0 ? 0 : ks.length - 1)
+        : (i + delta).clamp(0, ks.length - 1);
+    final id = ks[next].id;
+    if (extend && i >= 0 && id != current && _selected.contains(id)) {
+      _selected = Set.of(_selected)..remove(current);
+    }
+    selectKey(id, extend: extend);
+  }
+
+  /// Scrolls the graph so that key [id] is on screen.
+  void _ensureVisible(String id) {
+    final g = _layout?.geometry;
+    final clip = _clip;
+    if (g == null || clip == null || _tableMode) return;
+    final k = _trackOf(clip).keyframes.where((k) => k.id == id).firstOrNull;
+    if (k == null) return;
+    final c = widget.horizontalController;
+    final x = g.xOfLocal(k.offsetUs);
+    if (c.hasClients && (x < 16 || x > g.size.width - 16)) {
+      c.jumpTo((_scrollPixels(c) + x - g.size.width / 2)
+          .clamp(0.0, _maxScroll(c)));
+    }
+    final span = g.vMax - g.vMin;
+    if (k.value < g.vMin + span * 0.05 || k.value > g.vMax - span * 0.05) {
+      setState(() {
+        _vMin = k.value - span / 2;
+        _vMax = k.value + span / 2;
+      });
+    }
   }
 
   // ---------------------------------------------------------------- view
@@ -670,61 +931,327 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
 
   // ------------------------------------------------------------- editing
 
-  /// Applies [edit] to the shown track as one Undo step (through the
-  /// gesture API, so a locked track refuses it).
-  bool _applyBatch(
-      String description, KeyframeTrack Function(KeyframeTrack t) edit) {
+  /// Applies [edit] to the clip as one Undo step (through the gesture API,
+  /// so a locked track refuses it). `null`: refused; `false`: nothing changed.
+  bool? _applyClipEdit(
+      String description, TimelineClip Function(TimelineClip clip) edit) {
     final clip = _clip;
-    if (clip == null) return false;
+    if (clip == null) return null;
     if (!_notifier.beginKeyframeGesture(clip.id)) {
       setState(() => _statusOverride = _s.locked);
-      return false;
+      _announce(_s.locked);
+      return null;
     }
-    final current = _clip!;
-    _notifier.updateKeyframeGesture(current.copyWith(
-      transform:
-          current.transform.withTrack(_param, edit(_trackOf(current))),
-    ));
-    _notifier.commitKeyframeGesture(description: description);
-    return true;
+    _notifier.updateKeyframeGesture(edit(_clip!));
+    return _notifier.commitKeyframeGesture(description: description);
+  }
+
+  /// [_applyClipEdit] for an edit of the shown track.
+  bool? _applyBatch(
+          String description, KeyframeTrack Function(KeyframeTrack t) edit) =>
+      _applyClipEdit(
+          description,
+          (clip) => clip.copyWith(
+              transform:
+                  clip.transform.withTrack(_param, edit(_trackOf(clip)))));
+
+  /// Announces the result of an edit of [ids].
+  void _announceEdit(bool? changed, Set<String> ids) {
+    if (changed == null) return;
+    if (!changed) {
+      _announce(_s.unchanged);
+    } else if (ids.length == 1) {
+      _announce(_s.changed(_describe(ids.first) ?? ''));
+    } else {
+      _announce(_s.changedCount(ids.length));
+    }
   }
 
   void setInterpolation(KeyframeInterpolation interp) {
     final ids = Set.of(_selected);
-    if (ids.isEmpty) return;
-    _applyBatch('Change keyframe interpolation', (t) {
-      var next = t;
-      for (final id in ids) {
-        next = next.withInterpolation(id, interp);
-      }
-      return next;
-    });
+    if (ids.isEmpty) {
+      _announce(_s.noSelection);
+      return;
+    }
+    _announceEdit(
+        _applyBatch('Change keyframe interpolation', (t) {
+          var next = t;
+          for (final id in ids) {
+            next = next.withInterpolation(id, interp);
+          }
+          return next;
+        }),
+        ids);
   }
 
   void setTangentMode(KeyframeTangentMode mode) {
     final ids = Set.of(_selected);
-    if (ids.isEmpty) return;
-    _applyBatch('Change tangent mode', (t) {
-      var next = t;
-      for (final id in ids) {
-        next = next.withTangentMode(id, mode);
-      }
-      return next;
-    });
+    if (ids.isEmpty) {
+      _announce(_s.noSelection);
+      return;
+    }
+    _announceEdit(
+        _applyBatch('Change tangent mode', (t) {
+          var next = t;
+          for (final id in ids) {
+            next = next.withTangentMode(id, mode);
+          }
+          return next;
+        }),
+        ids);
+  }
+
+  void _cycleTangentMode() {
+    final clip = _clip;
+    final id = activeKeyId ?? _selected.firstOrNull;
+    if (clip == null || id == null) {
+      _announce(_s.noSelection);
+      return;
+    }
+    final mode = _trackOf(clip)
+        .keyframes
+        .where((k) => k.id == id)
+        .firstOrNull
+        ?.tangentMode;
+    const modes = KeyframeTangentMode.values;
+    setTangentMode(
+        modes[mode == null ? 0 : (modes.indexOf(mode) + 1) % modes.length]);
   }
 
   void deleteSelected() {
     final ids = Set.of(_selected);
-    if (ids.isEmpty) return;
-    if (_applyBatch('Remove keyframes', (t) {
+    if (ids.isEmpty) {
+      _announce(_s.noSelection);
+      return;
+    }
+    final changed = _applyBatch('Remove keyframes', (t) {
       var next = t;
       for (final id in ids) {
         next = next.removeById(id);
       }
       return next.recomputeAutoTangents();
-    })) {
-      setState(() => _selected = {});
+    });
+    if (changed == null) return;
+    setState(() {
+      _selected = {};
+      _activeId = null;
+      _handleOut = null;
+    });
+    _announce(_s.deleted(ids.length));
+  }
+
+  /// Keyboard/table deletion of key [id] alone.
+  void _deleteKey(String id) {
+    selectKey(id, announce: false);
+    deleteSelected();
+  }
+
+  /// [base] with the selected keys shifted by [dtUs] and [dv].
+  TimelineClip _shifted(TimelineClip base, int dtUs, double dv) {
+    final track = base.transform.trackFor(_param);
+    // Move the leading key first so neighbours do not block each other.
+    final moving = track.keyframes.where((k) => _selected.contains(k.id)).toList()
+      ..sort((a, b) => dtUs > 0
+          ? b.offsetUs.compareTo(a.offsetUs)
+          : a.offsetUs.compareTo(b.offsetUs));
+    var clip = base;
+    for (final k in moving) {
+      clip = _notifier.withKeyframeMoved(clip, _param, k.id,
+              offsetUs: dtUs == 0 ? null : k.offsetUs + dtUs,
+              value: dv == 0 ? null : k.value + dv) ??
+          clip;
     }
+    return clip;
+  }
+
+  /// Keyboard value step: 1 % / 1° / 0,01.
+  double get _valueStep =>
+      _param == TransformParam.rotationDeg ? 1.0 : 0.01;
+
+  /// Moves the selected keys by [frames] and/or [steps] of value.
+  void nudge({int frames = 0, int steps = 0}) {
+    final ids = Set.of(_selected);
+    if (ids.isEmpty) {
+      _announce(_s.noSelection);
+      return;
+    }
+    final frameUs = ref.read(projectProvider).project.fps.frameDurationUs;
+    final changed = _applyClipEdit(
+        frames != 0 ? 'Move keyframes' : 'Change keyframe value',
+        (clip) => _shifted(clip, frames * frameUs, steps * _valueStep));
+    _announceEdit(changed, ids);
+    final id = activeKeyId;
+    if (id != null) _ensureVisible(id);
+  }
+
+  /// Changes a handle of the active key: [dx] in hundredths of its segment
+  /// towards screen right, [steps] of value.
+  void nudgeHandle(bool out,
+      {int dx = 0, int steps = 0, bool breakAlignment = false}) {
+    final clip = _clip;
+    final id = activeKeyId;
+    if (clip == null || id == null) {
+      _announce(_s.noSelection);
+      return;
+    }
+    final ks = _trackOf(clip).keyframes;
+    final i = ks.indexWhere((k) => k.id == id);
+    final h = i < 0 ? null : GraphEditorLayout.effectiveHandle(ks, i, out);
+    if (h == null) {
+      _announce(_s.noHandles);
+      return;
+    }
+    // The in handle's length grows to the left.
+    final next = KeyframeTangent(
+      (h.x + (out ? dx : -dx) * 0.01).clamp(0.0, 1.0),
+      h.y + steps * _valueStep,
+    );
+    final changed = _applyClipEdit(
+        'Edit keyframe handles',
+        (c) =>
+            _notifier.withKeyframeHandles(c, _param, id,
+                inTangent: out ? null : next,
+                outTangent: out ? next : null,
+                breakAlignment: breakAlignment) ??
+            c);
+    if (changed == null) return;
+    _announce(changed
+        ? _s.changed(_describeHandle(id, out) ?? '')
+        : _s.unchanged);
+  }
+
+  /// H: key → out handle → in handle → key.
+  void _cycleHandle() {
+    final clip = _clip;
+    final id = activeKeyId;
+    if (clip == null || id == null) {
+      _announce(_s.noSelection);
+      return;
+    }
+    final ks = _trackOf(clip).keyframes;
+    final i = ks.indexWhere((k) => k.id == id);
+    if (i < 0) return;
+    final has = [
+      for (final out in [true, false])
+        if (GraphEditorLayout.effectiveHandle(ks, i, out) != null) out,
+    ];
+    if (has.isEmpty) {
+      _announce(_s.noHandles);
+      return;
+    }
+    final at = _handleOut == null ? -1 : has.indexOf(_handleOut!);
+    final next = at + 1 < has.length ? has[at + 1] : null;
+    setState(() {
+      // Handles are drawn for selected keys only.
+      _activeId = id;
+      _handleOut = next;
+    });
+    _announce(
+        (next == null ? _describe(id) : _describeHandle(id, next)) ?? '');
+  }
+
+  /// Applies the numeric changes of the dialog or the table to key [id].
+  void applyKeyEdit(String id, GraphKeyEdit edit) {
+    if (edit.isEmpty) return;
+    final changed = _applyClipEdit('Edit keyframe', (clip) {
+      TimelineClip withTrack(TimelineClip c, KeyframeTrack t) =>
+          c.copyWith(transform: c.transform.withTrack(_param, t));
+      var next = clip;
+      if (edit.interpolation != null) {
+        next = withTrack(
+            next, _trackOf(next).withInterpolation(id, edit.interpolation!));
+      }
+      if (edit.tangentMode != null) {
+        next = withTrack(
+            next, _trackOf(next).withTangentMode(id, edit.tangentMode!));
+      }
+      if (edit.inTangent != null || edit.outTangent != null) {
+        next = _notifier.withKeyframeHandles(next, _param, id,
+                inTangent: edit.inTangent, outTangent: edit.outTangent) ??
+            next;
+      }
+      if (edit.offsetUs != null || edit.value != null) {
+        next = _notifier.withKeyframeMoved(next, _param, id,
+                offsetUs: edit.offsetUs, value: edit.value) ??
+            next;
+      }
+      return next;
+    });
+    if (changed != null) selectKey(id, announce: false);
+    _announceEdit(changed, {id});
+  }
+
+  void _invalidInput() {
+    setState(() => _statusOverride = _s.invalidNumber);
+    _announce(_s.invalidNumber);
+  }
+
+  /// Opens the numeric dialog for key [id] (default: the active key).
+  Future<void> editKey([String? id]) async {
+    final clip = _clip;
+    id ??= activeKeyId;
+    if (clip == null || id == null) {
+      _announce(_s.noSelection);
+      return;
+    }
+    if (_isLocked(clip)) {
+      _announce(_s.locked);
+      return;
+    }
+    final ks = _trackOf(clip).keyframes;
+    final i = ks.indexWhere((k) => k.id == id);
+    if (i < 0) return;
+    selectKey(id, announce: false);
+    final s = _s;
+    final before = FocusManager.instance.primaryFocus;
+    final result = await showDialog<GraphKeyEdit>(
+      context: context,
+      builder: (_) => GraphKeyDialog(
+        strings: s,
+        param: _param,
+        title: s.keyLabel(
+            _param, i + 1, ks.length, isAuxiliaryKeyframe(ks[i])),
+        point: ks[i],
+        inHandle: GraphEditorLayout.effectiveHandle(ks, i, false),
+        outHandle: GraphEditorLayout.effectiveHandle(ks, i, true),
+      ),
+    );
+    if (!mounted) return;
+    if (before?.context != null) before!.requestFocus();
+    if (result != null) applyKeyEdit(id, result);
+  }
+
+  /// Inserts a key midway to the neighbour of [after] (default: the active
+  /// key); at the playhead when there is no such segment.
+  void insertKey({bool betweenKeys = false, String? after}) {
+    final clip = _clip;
+    if (clip == null) return;
+    int? local;
+    if (betweenKeys) {
+      final ks = _trackOf(clip).keyframes;
+      final id = after ?? activeKeyId;
+      final i = ks.indexWhere((k) => k.id == id);
+      if (i >= 0 && ks.length > 1) {
+        final j = i + 1 < ks.length ? i + 1 : i - 1;
+        local = (ks[i].offsetUs + ks[j].offsetUs) ~/ 2;
+      }
+    }
+    _addKey(localUs: local);
+  }
+
+  /// Ctrl+Z / Ctrl+Y inside the graph editor: the app's own commands, plus
+  /// an announcement.
+  void _history(bool redo) {
+    final state = ref.read(projectProvider);
+    if (!(redo ? state.canRedo : state.canUndo)) {
+      _announce(redo ? _s.nothingToRedo : _s.nothingToUndo);
+      return;
+    }
+    redo ? _notifier.redo() : _notifier.undo();
+    _handleOut = null;
+    final done = redo ? _s.redone : _s.undone;
+    final key = _describe(activeKeyId);
+    _announce(key == null ? done : '$done. $key');
   }
 
   void _addKey({int? localUs, double? value}) {
@@ -737,8 +1264,11 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
         _statusOverride = _s.locked;
       } else {
         _selected = {kf.id};
+        _activeId = kf.id;
+        _handleOut = null;
       }
     });
+    _announce(kf == null ? _s.locked : _s.added(_describe(kf.id) ?? ''));
   }
 
   void _addKeyAt(Offset pos, {required bool atCursorValue}) {
@@ -763,19 +1293,7 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     }
     final dtUs = (dx / g.pxPerSec * 1000000.0).round();
     final dv = g.valueOfY(d.down.dy + dy) - g.valueOfY(d.down.dy);
-    final track = base.transform.trackFor(_param);
-    final moving = track.keyframes.where((k) => _selected.contains(k.id)).toList()
-      ..sort((a, b) => dtUs > 0
-          ? b.offsetUs.compareTo(a.offsetUs)
-          : a.offsetUs.compareTo(b.offsetUs));
-    var clip = base;
-    for (final k in moving) {
-      clip = _notifier.withKeyframeMoved(clip, _param, k.id,
-              offsetUs: dtUs == 0 ? null : k.offsetUs + dtUs,
-              value: dy == 0 ? null : k.value + dv) ??
-          clip;
-    }
-    return clip;
+    return _shifted(base, dtUs, dy == 0 ? 0 : dv);
   }
 
   TimelineClip _movedHandle(_DragState d, Offset pos) {
@@ -835,6 +1353,10 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     }
     final handle = layout.hitHandle(pos);
     if (handle != null) {
+      setState(() {
+        _activeId = handle.$1.key.id;
+        _handleOut = handle.$2;
+      });
       _drag = _DragState(_DragKind.handle, pos)
         ..handleKeyId = handle.$1.key.id
         ..handleOut = handle.$2;
@@ -849,6 +1371,8 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
         } else if (!_selected.contains(hit.key.id)) {
           _selected = {hit.key.id};
         }
+        _activeId = hit.key.id;
+        _handleOut = null;
       });
       if (_selected.contains(hit.key.id)) {
         _drag = _DragState(_DragKind.keys, pos);
@@ -922,6 +1446,8 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       case _DragKind.box:
         final rect = Rect.fromPoints(d.down, d.current);
         setState(() {
+          _activeId = null;
+          _handleOut = null;
           if ((d.current - d.down).distance < 3) {
             if (d.boxBase.isEmpty) _selected = {};
           } else {
@@ -1004,16 +1530,46 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     });
   }
 
-  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
-    if (e is! KeyDownEvent) return KeyEventResult.ignored;
-    final key = e.logicalKey;
+  bool get _dragRunning {
     final d = _drag;
-    final gestureRunning = d != null && d.started && !d.cancelled;
+    return d != null && d.started && !d.cancelled;
+  }
+
+  static final List<LogicalKeyboardKey> _interpolationKeys = [
+    LogicalKeyboardKey.digit1,
+    LogicalKeyboardKey.digit2,
+    LogicalKeyboardKey.digit3,
+    LogicalKeyboardKey.digit4,
+    LogicalKeyboardKey.digit5,
+    LogicalKeyboardKey.digit6,
+  ];
+  static final List<LogicalKeyboardKey> _numpadKeys = [
+    LogicalKeyboardKey.numpad1,
+    LogicalKeyboardKey.numpad2,
+    LogicalKeyboardKey.numpad3,
+    LogicalKeyboardKey.numpad4,
+    LogicalKeyboardKey.numpad5,
+    LogicalKeyboardKey.numpad6,
+  ];
+
+  /// Keys of the focused canvas. Delete, Insert and Undo/Redo bubble up to
+  /// [_onPanelKey].
+  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
+    if (e is KeyUpEvent) return KeyEventResult.ignored;
+    final repeat = e is KeyRepeatEvent;
+    final key = e.logicalKey;
+    final kb = HardwareKeyboard.instance;
+    final d = _drag;
     if (key == LogicalKeyboardKey.escape) {
-      if (gestureRunning) {
+      if (_dragRunning) {
         _notifier.cancelKeyframeGesture();
-        d.cancelled = true;
+        d!.cancelled = true;
         setState(() {});
+        return KeyEventResult.handled;
+      }
+      if (_handleOut != null) {
+        setState(() => _handleOut = null);
+        _announce(_describe(activeKeyId) ?? '');
         return KeyEventResult.handled;
       }
       if (_selected.isNotEmpty) {
@@ -1023,19 +1579,122 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       return KeyEventResult.ignored;
     }
     // No Undo/Redo or other edits while a drag is in progress.
-    if (gestureRunning) return KeyEventResult.handled;
-    if (key == LogicalKeyboardKey.delete ||
-        key == LogicalKeyboardKey.backspace) {
-      if (_selected.isEmpty) return KeyEventResult.ignored;
-      deleteSelected();
+    if (_dragRunning) return KeyEventResult.handled;
+    if (kb.isControlPressed || kb.isMetaPressed) return KeyEventResult.ignored;
+    final shift = kb.isShiftPressed;
+    final alt = kb.isAltPressed;
+    final factor = shift ? 10 : 1;
+
+    final horizontal = key == LogicalKeyboardKey.arrowLeft
+        ? -1
+        : (key == LogicalKeyboardKey.arrowRight ? 1 : 0);
+    final vertical = key == LogicalKeyboardKey.arrowDown
+        ? -1
+        : (key == LogicalKeyboardKey.arrowUp ? 1 : 0);
+    if (horizontal != 0) {
+      if (_handleOut != null) {
+        nudgeHandle(_handleOut!,
+            dx: horizontal * factor, breakAlignment: alt);
+      } else if (alt) {
+        nudge(frames: horizontal * factor);
+      } else {
+        _stepKey(horizontal, extend: shift);
+      }
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyF &&
-        !HardwareKeyboard.instance.isControlPressed) {
-      fitView();
+    if (vertical != 0) {
+      if (_handleOut != null) {
+        nudgeHandle(_handleOut!,
+            steps: vertical * factor, breakAlignment: alt);
+      } else {
+        nudge(steps: vertical * factor);
+      }
       return KeyEventResult.handled;
     }
-    return KeyEventResult.ignored;
+    if (alt) return KeyEventResult.ignored;
+
+    VoidCallback? action;
+    final digit = math.max(
+        _interpolationKeys.indexOf(key), _numpadKeys.indexOf(key));
+    if (digit >= 0) {
+      action = () => setInterpolation(KeyframeInterpolation.values[digit]);
+    } else if (key == LogicalKeyboardKey.home) {
+      action = () => _stepKey(-1 << 30);
+    } else if (key == LogicalKeyboardKey.end) {
+      action = () => _stepKey(1 << 30);
+    } else if (key == LogicalKeyboardKey.pageUp ||
+        key == LogicalKeyboardKey.pageDown) {
+      final step = key == LogicalKeyboardKey.pageUp ? -1 : 1;
+      action = () => selectParameter(kGraphParams[
+          (kGraphParams.indexOf(_param) + step) % kGraphParams.length]);
+    } else if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      action = editKey;
+    } else if (key == LogicalKeyboardKey.keyH) {
+      action = _cycleHandle;
+    } else if (key == LogicalKeyboardKey.keyT) {
+      action = _cycleTangentMode;
+    } else if (key == LogicalKeyboardKey.keyF) {
+      action = fitView;
+    } else if (key == LogicalKeyboardKey.contextMenu ||
+        (key == LogicalKeyboardKey.f10 && shift)) {
+      action = _showKeyMenu;
+    }
+    if (action == null) return KeyEventResult.ignored;
+    if (!repeat) action();
+    return KeyEventResult.handled;
+  }
+
+  /// Keys that work anywhere in the graph editor (canvas, table, toolbar).
+  KeyEventResult _onPanelKey(FocusNode node, KeyEvent e) {
+    if (e is KeyUpEvent) return KeyEventResult.ignored;
+    final clip = _clip;
+    if (clip == null || clip.kind == ClipKind.audio) {
+      return KeyEventResult.ignored;
+    }
+    // Text fields of the table keep their own editing keys.
+    final focused = FocusManager.instance.primaryFocus?.context;
+    if (focused != null &&
+        (focused.widget is EditableText ||
+            focused.findAncestorWidgetOfExactType<EditableText>() != null)) {
+      return KeyEventResult.ignored;
+    }
+    if (_dragRunning) return KeyEventResult.handled;
+    final key = e.logicalKey;
+    final kb = HardwareKeyboard.instance;
+    final ctrl = kb.isControlPressed;
+    VoidCallback? action;
+    if (ctrl && key == LogicalKeyboardKey.keyZ) {
+      action = () => _history(kb.isShiftPressed);
+    } else if (ctrl && key == LogicalKeyboardKey.keyY) {
+      action = () => _history(true);
+    } else if (!ctrl &&
+        (key == LogicalKeyboardKey.delete ||
+            key == LogicalKeyboardKey.backspace)) {
+      // Never fall through to «delete the clip» from inside the graph.
+      action = deleteSelected;
+    } else if (!ctrl &&
+        (key == LogicalKeyboardKey.insert ||
+            key == LogicalKeyboardKey.keyK)) {
+      action = () => insertKey(betweenKeys: kb.isShiftPressed);
+    }
+    if (action == null) return KeyEventResult.ignored;
+    if (e is! KeyRepeatEvent) action();
+    return KeyEventResult.handled;
+  }
+
+  /// The canvas context menu at the active key (keyboard, assistive tech).
+  void _showKeyMenu() {
+    final box = _canvasBoxKey.currentContext?.findRenderObject() as RenderBox?;
+    final layout = _layout;
+    if (box == null || layout == null) return;
+    final id = activeKeyId;
+    final at = layout.keys.where((k) => k.key.id == id).firstOrNull?.position;
+    final local = at == null
+        ? box.size.center(Offset.zero)
+        : Offset(at.dx.clamp(0.0, box.size.width),
+            at.dy.clamp(0.0, box.size.height));
+    _showContextMenu(box.localToGlobal(local), local);
   }
 
   Future<void> _showContextMenu(Offset global, Offset local) async {
@@ -1159,6 +1818,9 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
       _vMin = _vMax = null;
       _hoverKeyId = null;
       _statusOverride = null;
+      _activeId = null;
+      _handleOut = null;
+      _announcement = '';
     }
     final track = clip == null ? const KeyframeTrack() : _trackOf(clip);
     if (_selected.any((id) => !track.keyframes.any((k) => k.id == id))) {
@@ -1166,6 +1828,14 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
         for (final k in track.keyframes)
           if (_selected.contains(k.id)) k.id,
       };
+    }
+    if (_handleOut != null) {
+      final ks = track.keyframes;
+      final i = ks.indexWhere((k) => k.id == activeKeyId);
+      if (i < 0 ||
+          GraphEditorLayout.effectiveHandle(ks, i, _handleOut!) == null) {
+        _handleOut = null;
+      }
     }
     final locked = clip != null && _isLocked(clip);
     final hasAux = track.keyframes.any(isAuxiliaryKeyframe);
@@ -1228,6 +1898,21 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
           ),
         ),
       );
+    } else if (_tableMode) {
+      _layout = null;
+      body = GraphKeyTable(
+        strings: s,
+        param: _param,
+        keys: track.keyframes,
+        selected: _selected,
+        editable: editable,
+        onSelect: (id) => selectKey(id),
+        onEdit: applyKeyEdit,
+        onDialog: editKey,
+        onInsertAfter: (id) => insertKey(betweenKeys: true, after: id),
+        onDelete: _deleteKey,
+        onInvalid: _invalidInput,
+      );
     } else {
       body = LayoutBuilder(builder: (ctx, cons) {
         final size = Size(cons.maxWidth, cons.maxHeight);
@@ -1253,6 +1938,8 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
           focusNode: _focus,
           onKeyEvent: _onKey,
           onFocusChange: (_) => setState(() {}),
+          // The canvas node below carries the focus semantics itself.
+          includeSemantics: false,
           child: MouseRegion(
             cursor: _hoverKeyId != null
                 ? (editable ? SystemMouseCursors.move : SystemMouseCursors.basic)
@@ -1269,7 +1956,17 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
               onPointerCancel: _onPointerCancel,
               onPointerHover: _onHover,
               onPointerSignal: _onSignal,
-              child: Stack(
+              child: Semantics(
+                key: const ValueKey('graph_canvas_semantics'),
+                container: true,
+                explicitChildNodes: true,
+                focusable: true,
+                focused: _focus.hasFocus && activeKeyId == null,
+                label: s.canvasLabel(_param, track.keyframes.length),
+                hint: s.keyboardHelp,
+                onTap: _focus.requestFocus,
+                child: Stack(
+                key: _canvasBoxKey,
                 fit: StackFit.expand,
                 children: [
                   RepaintBoundary(
@@ -1291,6 +1988,8 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
                             : null,
                         focused: _focus.hasFocus,
                         dimmed: !track.enabled || locked,
+                        activeKeyId: activeKeyId,
+                        handleOut: _handleOut,
                       ),
                     ),
                   ),
@@ -1303,7 +2002,9 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
                       ),
                     ),
                   ),
+                  ..._semanticNodes(s, layout, editable),
                 ],
+              ),
               ),
             ),
           ),
@@ -1326,20 +2027,26 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
           onAddAtPlayhead: () => _addKey(),
           onDelete: deleteSelected,
           onFit: fitView,
+          tableMode: _tableMode,
+          onTableMode: setTableMode,
         ),
         Expanded(child: body),
-        SizedBox(
-          height: 14,
-          child: Scrollbar(
-            controller: widget.horizontalController,
-            thumbVisibility: true,
-            child: SingleChildScrollView(
-              key: const ValueKey('graph_hscroll'),
+        // Kept alive under the table so the time scroll position survives.
+        Offstage(
+          offstage: _tableMode,
+          child: SizedBox(
+            height: 14,
+            child: Scrollbar(
               controller: widget.horizontalController,
-              scrollDirection: Axis.horizontal,
-              child: LayoutBuilder(builder: (ctx, cons) {
-                return SizedBox(width: widget.contentWidth, height: 14);
-              }),
+              thumbVisibility: true,
+              child: SingleChildScrollView(
+                key: const ValueKey('graph_hscroll'),
+                controller: widget.horizontalController,
+                scrollDirection: Axis.horizontal,
+                child: LayoutBuilder(builder: (ctx, cons) {
+                  return SizedBox(width: widget.contentWidth, height: 14);
+                }),
+              ),
             ),
           ),
         ),
@@ -1351,18 +2058,169 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
             color: c.surfaceElevated,
             border: Border(top: BorderSide(color: c.borderSubtle)),
           ),
-          child: Text(
-            clip == null ? '' : _status(s, clip, track, locked),
-            key: const ValueKey('graph_status'),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11, color: c.textSecondary),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  clip == null ? '' : _status(s, clip, track, locked),
+                  key: const ValueKey('graph_status'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: c.textSecondary),
+                ),
+              ),
+              // Results of actions, read out by screen readers. Changes only
+              // on an action, so hovering never re-announces.
+              Semantics(
+                key: const ValueKey('graph_live_region'),
+                container: true,
+                liveRegion: true,
+                label: _announcement,
+                child: const SizedBox(width: 1, height: 1),
+              ),
+            ],
           ),
         ),
       ],
     );
 
-    return Row(children: [left, Expanded(child: right)]);
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      includeSemantics: false,
+      onKeyEvent: _onPanelKey,
+      child: Row(children: [left, Expanded(child: right)]),
+    );
+  }
+
+  // ----------------------------------------------------------- semantics
+
+  /// One node per key and per drawn handle over the canvas. Nodes of keys
+  /// outside the view are kept at its edge, so every key stays reachable.
+  List<Widget> _semanticNodes(
+      GraphEditorStrings s, GraphEditorLayout layout, bool editable) {
+    final size = layout.geometry.size;
+    final ks = layout.track.keyframes;
+    final active = activeKeyId;
+
+    Widget node(String id, Offset at, Semantics Function(Widget child) wrap) {
+      const d = 16.0;
+      return Positioned(
+        key: ValueKey(id),
+        left: at.dx.clamp(d / 2, math.max(d / 2, size.width - d / 2)) - d / 2,
+        top: at.dy.clamp(d / 2, math.max(d / 2, size.height - d / 2)) - d / 2,
+        width: d,
+        height: d,
+        child: wrap(const SizedBox.expand()),
+      );
+    }
+
+    final nodes = <Widget>[];
+    for (final k in layout.keys) {
+      final id = k.key.id;
+      final number = k.index + 1;
+
+      Widget handle(bool out, Offset at) {
+        final h = GraphEditorLayout.effectiveHandle(ks, k.index, out)!;
+        String text(int steps) => s.handleValue(
+            _param, k.key.value, KeyframeTangent(h.x, h.y + steps * _valueStep));
+        void select() => setState(() {
+              _activeId = id;
+              _handleOut = out;
+            });
+        void change({int dx = 0, int steps = 0}) {
+          select();
+          nudgeHandle(out, dx: dx, steps: steps);
+        }
+
+        // A longer handle points away from its key.
+        final away = out ? 1 : -1;
+        return node(
+          'graph_sem_${out ? 'out' : 'in'}_$id',
+          at,
+          (child) => Semantics(
+            container: true,
+            sortKey: OrdinalSortKey(k.index * 3.0 + (out ? 2 : 0)),
+            button: true,
+            focusable: true,
+            focused:
+                _focus.hasFocus && active == id && _handleOut == out,
+            label: s.handleLabel(_param, number, ks.length, out),
+            value: text(0),
+            increasedValue: editable ? text(1) : null,
+            decreasedValue: editable ? text(-1) : null,
+            onTap: () {
+              select();
+              _focus.requestFocus();
+              _announce(_describeHandle(id, out) ?? '');
+            },
+            onIncrease: editable ? () => change(steps: 1) : null,
+            onDecrease: editable ? () => change(steps: -1) : null,
+            customSemanticsActions: editable
+                ? {
+                    CustomSemanticsAction(label: s.handleLonger): () =>
+                        change(dx: away * 5),
+                    CustomSemanticsAction(label: s.handleShorter): () =>
+                        change(dx: -away * 5),
+                    CustomSemanticsAction(label: s.edit): () => editKey(id),
+                  }
+                : null,
+            child: child,
+          ),
+        );
+      }
+
+      String valueText(double v) =>
+          s.keyValue(_param, k.key.copyWith(value: v));
+      void act(VoidCallback action) {
+        selectKey(id, announce: false);
+        action();
+      }
+
+      if (k.inHandle != null) nodes.add(handle(false, k.inHandle!));
+      nodes.add(node(
+        'graph_sem_key_$id',
+        k.position,
+        (child) => Semantics(
+          container: true,
+          sortKey: OrdinalSortKey(k.index * 3.0 + 1),
+          button: true,
+          selected: _selected.contains(id),
+          focusable: true,
+          focused: _focus.hasFocus && active == id && _handleOut == null,
+          label: s.keyLabel(_param, number, ks.length, k.isAuxiliary),
+          value: valueText(k.key.value),
+          increasedValue:
+              editable ? valueText(k.key.value + _valueStep) : null,
+          decreasedValue:
+              editable ? valueText(k.key.value - _valueStep) : null,
+          onTap: () {
+            selectKey(id);
+            _focus.requestFocus();
+          },
+          onIncrease:
+              editable ? () => act(() => nudge(steps: 1)) : null,
+          onDecrease:
+              editable ? () => act(() => nudge(steps: -1)) : null,
+          customSemanticsActions: editable
+              ? {
+                  CustomSemanticsAction(label: s.edit): () => editKey(id),
+                  CustomSemanticsAction(label: s.deleteKey): () =>
+                      _deleteKey(id),
+                  CustomSemanticsAction(label: s.chooseInterpolation): () =>
+                      act(_showKeyMenu),
+                  CustomSemanticsAction(label: s.moveEarlier): () =>
+                      act(() => nudge(frames: -1)),
+                  CustomSemanticsAction(label: s.moveLater): () =>
+                      act(() => nudge(frames: 1)),
+                }
+              : null,
+          child: child,
+        ),
+      ));
+      if (k.outHandle != null) nodes.add(handle(true, k.outHandle!));
+    }
+    return nodes;
   }
 }
 
@@ -1391,50 +2249,55 @@ class _ParamRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = VexumiColors.of(context);
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: label,
-      value: '$keyCount',
-      excludeSemantics: true,
-      child: InkWell(
-        onTap: onTap,
-        child: Container(
-          height: 26,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          decoration: BoxDecoration(
-            color: selected ? c.primaryMuted : Colors.transparent,
-            border: Border(
-              left: BorderSide(
-                  color: selected ? c.primary : Colors.transparent, width: 3),
-            ),
-          ),
-          child: Row(
-            children: [
-              _MarkerGlyph(shape: shape, color: color),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected ? c.textPrimary : c.textSecondary,
-                  ),
+    return MergeSemantics(
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: label,
+        value: '$keyCount',
+        child: InkWell(
+          onTap: onTap,
+          child: ExcludeSemantics(
+            child: Container(
+              height: 26,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(
+                color: selected ? c.primaryMuted : Colors.transparent,
+                border: Border(
+                  left: BorderSide(
+                      color: selected ? c.primary : Colors.transparent,
+                      width: 3),
                 ),
               ),
-              if (keyCount > 0 && !compact)
-                Text(
-                  '$keyCount',
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    color: active ? c.primary : c.textMuted,
-                    fontWeight: FontWeight.w600,
+              child: Row(
+                children: [
+                  _MarkerGlyph(shape: shape, color: color),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight:
+                            selected ? FontWeight.w700 : FontWeight.w500,
+                        color: selected ? c.textPrimary : c.textSecondary,
+                      ),
+                    ),
                   ),
-                ),
-            ],
+                  if (keyCount > 0 && !compact)
+                    Text(
+                      '$keyCount',
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: active ? c.primary : c.textMuted,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -1456,8 +2319,12 @@ class _GraphToolbar extends StatelessWidget {
     required this.onAddAtPlayhead,
     required this.onDelete,
     required this.onFit,
+    required this.tableMode,
+    required this.onTableMode,
   });
 
+  final bool tableMode;
+  final ValueChanged<bool> onTableMode;
   final GraphEditorStrings strings;
   final TransformParam param;
   final Color paramColor;
@@ -1481,32 +2348,36 @@ class _GraphToolbar extends StatelessWidget {
     Widget chip(String key, String label, bool active, VoidCallback? onTap) {
       return Padding(
         padding: const EdgeInsets.only(right: 3),
-        child: Semantics(
-          button: true,
-          selected: active,
-          enabled: onTap != null,
-          label: label,
-          excludeSemantics: true,
-          child: InkWell(
-            key: ValueKey(key),
-            borderRadius: BorderRadius.circular(4),
-            onTap: onTap,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: active ? c.primaryMuted : Colors.transparent,
-                borderRadius: BorderRadius.circular(4),
-                border: Border.all(
-                    color: active ? c.primary : c.borderSubtle, width: 1),
-              ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                  color: onTap == null
-                      ? c.textMuted
-                      : (active ? c.primary : c.textSecondary),
+        child: MergeSemantics(
+          child: Semantics(
+            button: true,
+            selected: active,
+            enabled: onTap != null,
+            label: label,
+            child: InkWell(
+              key: ValueKey(key),
+              borderRadius: BorderRadius.circular(4),
+              onTap: onTap,
+              child: ExcludeSemantics(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: active ? c.primaryMuted : Colors.transparent,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                        color: active ? c.primary : c.borderSubtle, width: 1),
+                  ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                      color: onTap == null
+                          ? c.textMuted
+                          : (active ? c.primary : c.textSecondary),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -1529,7 +2400,8 @@ class _GraphToolbar extends StatelessWidget {
           iconSize: 16,
           tooltip: tip,
           onPressed: onTap,
-          icon: Icon(data, color: onTap == null ? null : color),
+          icon: Icon(data,
+              color: onTap == null ? null : color, semanticLabel: tip),
         );
 
     return Container(
@@ -1543,6 +2415,22 @@ class _GraphToolbar extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 8),
         child: Row(
           children: [
+            chip('graph_view_graph', s.viewGraph, !tableMode,
+                () => onTableMode(false)),
+            chip('graph_view_table', s.viewTable, tableMode,
+                () => onTableMode(true)),
+            Tooltip(
+              key: const ValueKey('graph_keyboard_help'),
+              message: s.keyboardHelp,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Icon(FluentIcons.keyboard_20_regular,
+                    size: 15,
+                    color: c.textSecondary,
+                    semanticLabel: s.keyboard),
+              ),
+            ),
+            const VerticalDivider(width: 14, indent: 7, endIndent: 7),
             Container(
               width: 8,
               height: 8,
@@ -1624,8 +2512,12 @@ class _GraphPainter extends CustomPainter {
     required this.box,
     required this.focused,
     required this.dimmed,
+    required this.activeKeyId,
+    required this.handleOut,
   });
 
+  final String? activeKeyId;
+  final bool? handleOut;
   final GraphEditorLayout layout;
   final TransformParam param;
   final int clipDurationUs;
@@ -1807,11 +2699,15 @@ class _GraphPainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.5;
     for (final k in layout.keys) {
-      for (final h in [k.inHandle, k.outHandle]) {
+      for (final (out, h) in [(false, k.inHandle), (true, k.outHandle)]) {
         if (h == null) continue;
         canvas.drawLine(k.position, h, handleLine);
         canvas.drawCircle(h, 4, handleFill);
         canvas.drawCircle(h, 4, handleStroke);
+        // Keyboard focus on a handle: a second ring.
+        if (k.key.id == activeKeyId && handleOut == out) {
+          canvas.drawCircle(h, 7.5, handleStroke);
+        }
       }
     }
 
@@ -1845,6 +2741,10 @@ class _GraphPainter extends CustomPainter {
       }
       if (sel) {
         canvas.drawCircle(k.position, r + 3, ring);
+        // The keyboard cursor inside a multi-selection.
+        if (selected.length > 1 && k.key.id == activeKeyId) {
+          canvas.drawCircle(k.position, r + 6, ring);
+        }
       }
     }
 
@@ -1880,6 +2780,8 @@ class _GraphPainter extends CustomPainter {
       old.box != box ||
       old.focused != focused ||
       old.dimmed != dimmed ||
+      old.activeKeyId != activeKeyId ||
+      old.handleOut != handleOut ||
       !setEquals(old.selected, selected);
 }
 
