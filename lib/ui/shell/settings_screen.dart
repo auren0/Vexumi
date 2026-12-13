@@ -311,7 +311,6 @@ class SettingsView extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
                   title: Text(s.autosave),
                   value: settings.autosaveEnabled,
                   onChanged: notifier.setAutosaveEnabled,
