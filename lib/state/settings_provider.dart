@@ -17,7 +17,17 @@ enum PreviewQuality {
 
 @immutable
 class SettingsState {
-  static const autosaveIntervals = [15, 30, 60, 120, 300, 600];
+  /// "Immediately": a save follows every finished edit.
+  static const int autosaveImmediately = 0;
+  static const autosaveIntervals = [
+    autosaveImmediately,
+    15,
+    30,
+    60,
+    120,
+    300,
+    600,
+  ];
   static const double defaultLeftPanelWidth = 290.0;
   static const double defaultRightPanelWidth = 300.0;
   static const double defaultTimelineHeight = 290.0;

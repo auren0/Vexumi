@@ -327,7 +327,9 @@ class SettingsView extends ConsumerWidget {
                     return DropdownMenuItem(
                       value: seconds,
                       child: Text(
-                        '${seconds < 60 ? seconds : seconds ~/ 60} $unit',
+                        seconds == SettingsState.autosaveImmediately
+                            ? (s.isRu ? 'Сразу' : 'Immediately')
+                            : '${seconds < 60 ? seconds : seconds ~/ 60} $unit',
                       ),
                     );
                   }).toList(),
