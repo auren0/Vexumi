@@ -309,11 +309,12 @@ class TopToolbar extends ConsumerWidget {
                         label: s.resetLayoutButton,
                       ),
                       const PopupMenuDivider(),
-                      buildVexumiPopupMenuItem(
-                        value: 'ai',
-                        icon: FluentIcons.sparkle_16_filled,
-                        label: s.vexumiAiTitle,
-                      ),
+                      if (!settings.aiDisabled)
+                        buildVexumiPopupMenuItem(
+                          value: 'ai',
+                          icon: FluentIcons.sparkle_16_filled,
+                          label: s.vexumiAiTitle,
+                        ),
                       if (!showVerticalStudio)
                         buildVexumiPopupMenuItem(
                           value: 'vertical_studio',
@@ -387,7 +388,7 @@ class TopToolbar extends ConsumerWidget {
               ),
             ),
             const SizedBox(width: 6),
-            if (showAiButton)
+            if (showAiButton && !settings.aiDisabled)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 3),
                 child: Tooltip(
@@ -445,7 +446,7 @@ class TopToolbar extends ConsumerWidget {
                   ),
                 ),
               ),
-            if (showUtilityIcons)
+            if (showUtilityIcons && !settings.aiDisabled)
               IconButton(
                 tooltip: s.twitchClipsButton,
                 icon: Icon(

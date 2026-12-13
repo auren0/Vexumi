@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../ai/ai_models.dart';
 import '../../ai/vexumi_ai_service.dart';
+import '../widgets/common/compact_switch_tile.dart';
 import '../../core/l10n/app_localizations.dart';
 import '../../core/theme/vexumi_theme.dart';
 import '../../integrations/platform_integrations_service.dart';
@@ -399,10 +400,33 @@ class SettingsView extends ConsumerWidget {
           const SizedBox(height: 18),
           _SettingsSectionCard(
             icon: FluentIcons.sparkle_20_regular,
-            title: s.isRu
-                ? 'Искусственный интеллект (Vexumi AI)'
-                : 'Artificial Intelligence (Vexumi AI)',
-            child: const _AiSettingsSection(),
+            title: settings.aiDisabled
+                ? (s.isRu ? 'Искусственный интеллект' : 'Artificial Intelligence')
+                : (s.isRu
+                      ? 'Искусственный интеллект (Vexumi AI)'
+                      : 'Artificial Intelligence (Vexumi AI)'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                CompactSwitchTile(
+                  key: const ValueKey('settings-disable-ai'),
+                  title: s.isRu ? 'Отключить ИИ' : 'Disable AI',
+                  value: settings.aiDisabled,
+                  onChanged: notifier.setAiDisabled,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  s.isRu
+                      ? 'Убирает все функции ИИ из интерфейса и не даёт им работать. Проекты, субтитры и результаты анализа сохраняются.'
+                      : 'Removes every AI feature from the interface and stops it from running. Projects, subtitles and analysis results are kept.',
+                  style: TextStyle(fontSize: 12, color: c.textSecondary),
+                ),
+                if (!settings.aiDisabled) ...[
+                  const SizedBox(height: 16),
+                  const _AiSettingsSection(),
+                ],
+              ],
+            ),
           ),
           const SizedBox(height: 18),
           _SettingsSectionCard(

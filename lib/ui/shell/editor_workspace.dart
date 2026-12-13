@@ -474,6 +474,11 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
 
   Widget _buildMobileTouchLayout(
       BoxConstraints constraints, AppStrings s, VexumiPalette c) {
+    final aiOff = ref.watch(settingsProvider.select((v) => v.aiDisabled));
+    // The AI tab (3) is gone while AI is off.
+    final bottomIndex = aiOff && _mobileBottomIndex == 3
+        ? 0
+        : _mobileBottomIndex;
     return Column(
       children: [
         const TopToolbar(isCompact: true),
@@ -482,7 +487,7 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
           child: VideoPreviewPane(),
         ),
         Expanded(
-          child: switch (_mobileBottomIndex) {
+          child: switch (bottomIndex) {
             0 => const TimelinePanel(isCompact: true),
             1 => const LeftBrowserPanel(),
             2 => const PropertiesPanel(),
@@ -492,7 +497,7 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
         NavigationBar(
           height: 58,
           backgroundColor: c.surface,
-          selectedIndex: _mobileBottomIndex,
+          selectedIndex: bottomIndex,
           onDestinationSelected: (i) =>
               setState(() => _mobileBottomIndex = i),
           destinations: [
@@ -511,11 +516,12 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
               selectedIcon: const Icon(FluentIcons.options_20_filled),
               label: s.inspector,
             ),
-            NavigationDestination(
-              icon: const Icon(FluentIcons.sparkle_20_regular),
-              selectedIcon: const Icon(FluentIcons.sparkle_20_filled),
-              label: 'Vexumi AI',
-            ),
+            if (!aiOff)
+              const NavigationDestination(
+                icon: Icon(FluentIcons.sparkle_20_regular),
+                selectedIcon: Icon(FluentIcons.sparkle_20_filled),
+                label: 'Vexumi AI',
+              ),
           ],
         ),
       ],
@@ -650,6 +656,9 @@ class _RightWorkspacePanel extends ConsumerWidget {
     final s = AppStrings(ref.watch(settingsProvider).language);
     final c = VexumiColors.of(context);
 
+    final aiOff = ref.watch(settingsProvider.select((v) => v.aiDisabled));
+    final showAi = this.showAi && !aiOff;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -709,8 +718,8 @@ class _RightWorkspacePanel extends ConsumerWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 4),
-                  Expanded(
+                  if (!aiOff) const SizedBox(width: 4),
+                  if (!aiOff) Expanded(
                     child: Material(
                       color: showAi ? c.primaryMuted : Colors.transparent,
                       borderRadius: BorderRadius.circular(5),

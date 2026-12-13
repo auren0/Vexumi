@@ -684,24 +684,26 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
               label: Text(s.openFromDisk),
             ),
           ),
-          const SizedBox(height: 8),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            child: OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 10),
+          if (!ref.watch(settingsProvider.select((v) => v.aiDisabled))) ...[
+            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                ),
+                onPressed: () {
+                  showDialog(
+                    context: context,
+                    builder: (_) => const TwitchClipsDialog(),
+                  );
+                },
+                icon: Icon(FluentIcons.sparkle_20_regular,
+                    size: 17, color: c.primary),
+                label: Text(s.twitchClipsButton),
               ),
-              onPressed: () {
-                showDialog(
-                  context: context,
-                  builder: (_) => const TwitchClipsDialog(),
-                );
-              },
-              icon: Icon(FluentIcons.sparkle_20_regular,
-                  size: 17, color: c.primary),
-              label: Text(s.twitchClipsButton),
             ),
-          ),
+          ],
           const SizedBox(height: 16),
           const Divider(height: 1),
           const SizedBox(height: 8),

@@ -59,6 +59,7 @@ void main() {
     final tmp = Directory.systemTemp.createTempSync('vexumi_ui_desktop_');
     final cache = SqliteCacheService();
     await tester.runAsync(() => cache.init(overrideDirectory: tmp.path));
+    cache.saveSetting('ai_disabled', 'false');
     final engine = EngineController(
         initialWidth: 320, initialHeight: 180, cacheBudgetMb: 32);
 
@@ -332,6 +333,7 @@ void main() {
     final tmp = Directory.systemTemp.createTempSync('vexumi_ui_material_');
     final cache = SqliteCacheService();
     await tester.runAsync(() => cache.init(overrideDirectory: tmp.path));
+    cache.saveSetting('ai_disabled', 'false');
     final engine = EngineController(
         initialWidth: 320, initialHeight: 180, cacheBudgetMb: 32);
 

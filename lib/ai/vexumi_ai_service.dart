@@ -197,8 +197,48 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     return '$prefix-${DateTime.now().microsecondsSinceEpoch}-$_seq';
   }
 
+  /// True while the user has AI switched off. Every entry point that starts
+  /// work, loads a model or uses the network checks it, before and after
+  /// each long wait.
+  bool get _isAiOff => ref.read(settingsProvider).aiDisabled;
+
+  /// Cancels what is running. Results already on disk or in the project stay.
+  void _stopRunningWork() {
+    _cancelledJobIds.addAll(_jobCancelTokens.keys);
+    for (final token in _jobCancelTokens.values.toList()) {
+      token.cancel();
+    }
+    _jobCancelTokens.clear();
+    state = state.copyWith(
+      jobs: [
+        for (final job in state.jobs)
+          job.status == AiJobStatus.running || job.status == AiJobStatus.queued
+              ? job.copyWith(status: AiJobStatus.cancelled)
+              : job,
+      ],
+    );
+  }
+
+  /// Registers a request that is not a visible job, so that switching AI off
+  /// cancels it as well.
+  Future<T> _cancellable<T>(
+    Future<T> Function(AiCancellationToken token) request,
+  ) async {
+    final id = _nextId('request');
+    final token = AiCancellationToken();
+    _jobCancelTokens[id] = token;
+    try {
+      return await request(token);
+    } finally {
+      _jobCancelTokens.remove(id);
+    }
+  }
+
   @override
   VexumiAiState build() {
+    ref.listen(settingsProvider.select((s) => s.aiDisabled), (_, disabled) {
+      if (disabled) _stopRunningWork();
+    });
     final cache = ref.read(sqliteCacheProvider);
     final providerRaw = cache.getSetting('ai_provider');
     final endpointRaw = cache.getSetting('ai_endpoint') ?? '';
@@ -354,7 +394,9 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     int sourceUs, {
     required AiCancellationToken cancelToken,
   }) async {
-    if (state.providerKind != AiProviderKind.openAiCompatible) return null;
+    if (_isAiOff || state.providerKind != AiProviderKind.openAiCompatible) {
+      return null;
+    }
     final client = OpenAiCompatibleProvider(
       credentialsService: ref.read(secureCredentialsProvider),
     );
@@ -373,7 +415,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       );
       if (!extracted || cancelToken.isCancelled) return null;
       final image = await png.readAsBytes();
-      if (!ref.mounted || cancelToken.isCancelled ||
+      if (!ref.mounted || cancelToken.isCancelled || _isAiOff ||
           state.providerKind != config.kind ||
           state.cloudConsentGranted != config.cloudConsentGranted ||
           state.customEndpoint != config.customEndpoint ||
@@ -391,7 +433,10 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
         imagePng: image,
         cancelToken: cancelToken,
       );
-      if (!ref.mounted || cancelToken.isCancelled || !result.isSuccess) return null;
+      if (!ref.mounted || cancelToken.isCancelled || _isAiOff ||
+          !result.isSuccess) {
+        return null;
+      }
       _addSpend(result.estimatedCostUsd);
       final region = result.data?['region'];
       if (region is! Map) return null;
@@ -421,6 +466,8 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
   Future<AiProviderHealthStatus> checkProviderConnection({
     AiCancellationToken? cancelToken,
   }) async {
+    if (_isAiOff) return state.providerHealth;
+    final previousHealth = state.providerHealth;
     state = state.copyWith(
       providerHealth: const AiProviderHealthStatus(
         state: AiProviderHealthState.checking,
@@ -434,8 +481,14 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       sttService: ref.read(speechToTextServiceProvider),
     );
     final client = registry.clientFor(state.providerKind);
-    final status =
-        await client.checkHealthAndModels(config, cancelToken: cancelToken);
+    if (_isAiOff) {
+      state = state.copyWith(providerHealth: previousHealth);
+      return previousHealth;
+    }
+    final status = await _cancellable((token) {
+      cancelToken?.onCancel(token.cancel);
+      return client.checkHealthAndModels(config, cancelToken: token);
+    });
 
     var nextModel = state.selectedLlmModel;
     if ((nextModel.isEmpty ||
@@ -477,6 +530,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     HighlightFocus focus = HighlightFocus.all,
     int preferredDurationSec = 15,
   }) async {
+    if (_isAiOff) return null;
     final cache = ref.read(sqliteCacheProvider);
     if (!forceRefresh &&
         !_injectedTranscripts.containsKey(asset.filePath) &&
@@ -727,6 +781,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     String language, {
     AiCancellationToken? cancelToken,
   }) async {
+    if (_isAiOff) return const SttResult(error: 'AI is disabled');
     final provider = state.providerKind;
     final vault = ref.read(secureCredentialsProvider);
     await vault.init(
@@ -741,6 +796,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
             'Monthly AI budget limit (\$${state.maxMonthlyBudgetUsd.toStringAsFixed(2)}) reached',
       );
     }
+    if (_isAiOff) return const SttResult(error: 'AI is disabled');
     return ref.read(speechToTextServiceProvider).transcribe(
           filePath: asset.filePath,
           language: language,
@@ -1445,6 +1501,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     SubtitleStylePreset? stylePreset,
     TextAnimationPreset? animationOverride,
   }) async {
+    if (_isAiOff) return;
     final projNotifier = ref.read(projectProvider.notifier);
     final currentProj = ref.read(projectProvider).project;
     final videoAsset = currentProj.assets
@@ -1460,7 +1517,8 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       return;
     }
     final report = await analyzeVideoAsset(videoAsset, language: language);
-    if (!ref.mounted || ref.read(projectProvider).project.id != currentProj.id) {
+    if (!ref.mounted || _isAiOff ||
+        ref.read(projectProvider).project.id != currentProj.id) {
       return;
     }
     final rawSegments = report?.transcript ?? const <TranscriptSegment>[];
@@ -1630,6 +1688,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     required ReframeLayoutTemplate template,
     WebcamRegionConfig? webcamConfigOverride,
   }) {
+    if (_isAiOff) return;
     final projNotifier = ref.read(projectProvider.notifier);
     final current = ref.read(projectProvider).project;
     if (current.clips.where((c) => c.kind == ClipKind.video).isEmpty) return;
@@ -1899,6 +1958,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     required MediaAsset asset,
     required AutoClipConfig config,
   }) async {
+    if (_isAiOff) return;
     final report = await analyzeVideoAsset(
       asset,
       language: config.subtitleLanguage,
@@ -1906,6 +1966,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       focus: config.highlightFocus,
       preferredDurationSec: config.preferredDurationSec,
     );
+    if (_isAiOff) return;
     if (report == null || report.highlights.isEmpty) {
       state = state.copyWith(
         notice:
@@ -1968,6 +2029,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
   }
 
   Future<void> applyPendingAutoClips() async {
+    if (_isAiOff) return;
     final asset = state.pendingAutoClipAsset;
     final config = state.pendingAutoClipConfig;
     final selected = state.pendingAutoClips.where((c) => c.selected).toList();
@@ -1994,6 +2056,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     Map<String, int>? durationsByHighlightId,
     WebcamRegionConfig? webcamConfigOverride,
   }) async {
+    if (_isAiOff) return;
     final sw = Stopwatch()..start();
     final memBefore = ProcessInfo.currentRss;
     final spendBefore = state.estimatedSpendUsd;
@@ -2005,7 +2068,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       focus: config.highlightFocus,
       preferredDurationSec: config.preferredDurationSec,
     );
-    if (report == null) return;
+    if (report == null || _isAiOff) return;
 
     final projNotifier = ref.read(projectProvider.notifier);
     final current = ref.read(projectProvider).project;
@@ -2019,7 +2082,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       durationsByHighlightId: durationsByHighlightId,
       webcamConfig: webcamConfigOverride ?? state.webcamConfig,
     );
-    if (built == null) return;
+    if (built == null || _isAiOff) return;
 
     projNotifier.applyProjectReplacement(
       built.project,
@@ -2233,6 +2296,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
   /// Removes long pauses from video/audio clips on the timeline while keeping
   /// undo/redo history intact.
   Future<void> removeLongPausesFromTimeline() async {
+    if (_isAiOff) return;
     final projNotifier = ref.read(projectProvider.notifier);
     final current = ref.read(projectProvider).project;
     if (current.clips.isEmpty) return;
@@ -2303,9 +2367,11 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
 
   /// Adds a licensed background music track with automatic speech ducking.
   Future<void> addLicensedBackgroundMusic(LicensedMusicTrack track) async {
+    if (_isAiOff) return;
     final projNotifier = ref.read(projectProvider.notifier);
     final current = ref.read(projectProvider).project;
     final updated = await _addMusicInMemory(current, track);
+    if (_isAiOff) return;
     projNotifier.applyProjectReplacement(
       updated,
       label: 'AI: Add music (${track.titleEn})',
@@ -2382,7 +2448,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
   /// commands.
   Future<void> submitNaturalLanguagePrompt(String rawPrompt) async {
     final prompt = rawPrompt.trim();
-    if (prompt.isEmpty) return;
+    if (_isAiOff || prompt.isEmpty) return;
     final isRu = ref.read(settingsProvider).language == AppLanguage.ru;
 
     final updatedLog = [...state.chatLog, (true, prompt)];
@@ -2430,11 +2496,16 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       sttService: ref.read(speechToTextServiceProvider),
     );
     final client = registry.clientFor(state.providerKind);
-    final llmRes = await client.generateStructuredJson(
-      config: config,
-      systemInstruction: _plannerSystemInstruction(isRu),
-      userPrompt: prompt,
+    if (_isAiOff) return;
+    final llmRes = await _cancellable(
+      (token) => client.generateStructuredJson(
+        config: config,
+        systemInstruction: _plannerSystemInstruction(isRu),
+        userPrompt: prompt,
+        cancelToken: token,
+      ),
     );
+    if (_isAiOff) return;
     if (llmRes.isSuccess && llmRes.data != null) {
       _addSpend(llmRes.estimatedCostUsd);
       final cloudData = llmRes.data!;
@@ -3036,7 +3107,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
   /// as ONE atomic Undo snapshot so a single Ctrl+Z reverts the entire action.
   Future<void> confirmAndExecutePendingPlan() async {
     final plan = state.pendingPlan;
-    if (plan == null) return;
+    if (_isAiOff || plan == null) return;
     state = state.copyWith(clearPendingPlan: true);
 
     final isRu = ref.read(settingsProvider).language == AppLanguage.ru;
@@ -3182,6 +3253,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
               calm ? builtInLicensedMusic.first : builtInLicensedMusic[2],
             );
           }
+          if (_isAiOff) return;
           final reframed = _reframeProjectInMemory(
             current: working,
             aspect: aspectPreset,
@@ -3204,6 +3276,7 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
         }
     }
 
+    if (_isAiOff) return;
     final doneMsg = isRu
         ? 'План успешно применён к проекту. Весь результат можно отменить одним нажатием Ctrl+Z (Undo).'
         : 'Plan applied to project. The entire result can be reverted with a single Ctrl+Z (Undo).';

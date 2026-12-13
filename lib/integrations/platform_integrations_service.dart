@@ -20,6 +20,7 @@ import '../domain/models/track.dart';
 import '../state/app_services_provider.dart';
 import '../state/export_provider.dart';
 import '../state/project_provider.dart';
+import '../state/settings_provider.dart';
 import 'instagram_oauth.dart';
 import 'oauth_pkce_helper.dart';
 import 'platform_upload_clients.dart';
@@ -1539,6 +1540,7 @@ class PlatformIntegrationsNotifier extends Notifier<PlatformIntegrationsState> {
     required AutoClipConfig config,
     bool isRu = true,
   }) async {
+    bool aiOff() => ref.read(settingsProvider).aiDisabled;
     final localPath = vod.localFilePath;
     if (localPath == null || !File(localPath).existsSync()) {
       state = state.copyWith(
@@ -1548,6 +1550,7 @@ class PlatformIntegrationsNotifier extends Notifier<PlatformIntegrationsState> {
       );
       return const [];
     }
+    if (aiOff()) return const [];
 
     state = state.copyWith(
       isAnalyzingStream: true,
@@ -1572,6 +1575,10 @@ class PlatformIntegrationsNotifier extends Notifier<PlatformIntegrationsState> {
         language: config.subtitleLanguage,
       );
 
+      if (aiOff()) {
+        state = state.copyWith(isAnalyzingStream: false);
+        return const [];
+      }
       state = state.copyWith(streamAnalysisProgress: 0.8);
 
       final highlights = analysis?.highlights ?? const <HighlightMoment>[];
