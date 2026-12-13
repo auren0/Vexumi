@@ -288,12 +288,12 @@ class SettingsView extends ConsumerWidget {
                 SegmentedButton<AppLanguage>(
                   segments: const [
                     ButtonSegment(
-                      value: AppLanguage.ru,
-                      label: Text('Русский'),
-                    ),
-                    ButtonSegment(
                       value: AppLanguage.en,
                       label: Text('English'),
+                    ),
+                    ButtonSegment(
+                      value: AppLanguage.ru,
+                      label: Text('Русский'),
                     ),
                   ],
                   selected: {settings.language},

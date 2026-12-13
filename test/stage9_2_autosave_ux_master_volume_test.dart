@@ -99,6 +99,7 @@ void main() {
     directory = Directory.systemTemp.createTempSync('vexumi-stage9_2-');
     cache = SqliteCacheService();
     await cache.init(overrideDirectory: directory.path);
+    cache.saveSetting('language', 'ru');
     repo = _MemoryRepo(cache);
     engine = _GainEngine();
     container = ProviderContainer(

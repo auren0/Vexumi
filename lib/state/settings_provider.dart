@@ -23,7 +23,7 @@ class SettingsState {
   static const double defaultTimelineHeight = 290.0;
 
   const SettingsState({
-    this.language = AppLanguage.ru,
+    this.language = AppLanguage.en,
     this.themeMode = AppThemeMode.dark,
     this.fontFamily = AppFontFamily.system,
     this.previewQuality = PreviewQuality.half,
@@ -110,7 +110,7 @@ class SettingsNotifier extends Notifier<SettingsState> {
   SettingsState _loadFromCache() {
     final cache = ref.read(sqliteCacheProvider);
     final savedLang = cache.getSetting('language');
-    final lang = savedLang == 'en' ? AppLanguage.en : AppLanguage.ru;
+    final lang = savedLang == 'ru' ? AppLanguage.ru : AppLanguage.en;
 
     final themeMode = AppThemeMode.fromStorage(cache.getSetting('theme_mode'));
     VexumiColors.setActiveMode(themeMode);
