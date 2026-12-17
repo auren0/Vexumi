@@ -17,13 +17,23 @@ enum PreviewQuality {
 
 @immutable
 class SettingsState {
-  static const autosaveIntervals = [15, 30, 60, 120, 300, 600];
+  /// "Immediately": a save follows every finished edit.
+  static const int autosaveImmediately = 0;
+  static const autosaveIntervals = [
+    autosaveImmediately,
+    15,
+    30,
+    60,
+    120,
+    300,
+    600,
+  ];
   static const double defaultLeftPanelWidth = 290.0;
   static const double defaultRightPanelWidth = 300.0;
   static const double defaultTimelineHeight = 290.0;
 
   const SettingsState({
-    this.language = AppLanguage.ru,
+    this.language = AppLanguage.en,
     this.themeMode = AppThemeMode.dark,
     this.fontFamily = AppFontFamily.system,
     this.previewQuality = PreviewQuality.half,
@@ -32,6 +42,7 @@ class SettingsState {
     this.showProfiler = false,
     this.useProxyPlayback = false,
     this.showAiPanel = false,
+    this.aiDisabled = true,
     this.autosaveEnabled = true,
     this.autosaveSeconds = 30,
     this.autosaveBackups = 3,
@@ -51,6 +62,10 @@ class SettingsState {
   final bool showProfiler;
   final bool useProxyPlayback;
   final bool showAiPanel;
+
+  /// Hides every AI feature and stops it from doing any work. Nothing the
+  /// user made with AI is deleted.
+  final bool aiDisabled;
   final bool autosaveEnabled;
   final int autosaveSeconds;
   final int autosaveBackups;
@@ -70,6 +85,7 @@ class SettingsState {
     bool? showProfiler,
     bool? useProxyPlayback,
     bool? showAiPanel,
+    bool? aiDisabled,
     bool? autosaveEnabled,
     int? autosaveSeconds,
     int? autosaveBackups,
@@ -89,6 +105,7 @@ class SettingsState {
       showProfiler: showProfiler ?? this.showProfiler,
       useProxyPlayback: useProxyPlayback ?? this.useProxyPlayback,
       showAiPanel: showAiPanel ?? this.showAiPanel,
+      aiDisabled: aiDisabled ?? this.aiDisabled,
       autosaveEnabled: autosaveEnabled ?? this.autosaveEnabled,
       autosaveSeconds: autosaveSeconds ?? this.autosaveSeconds,
       autosaveBackups: autosaveBackups ?? this.autosaveBackups,
@@ -110,7 +127,7 @@ class SettingsNotifier extends Notifier<SettingsState> {
   SettingsState _loadFromCache() {
     final cache = ref.read(sqliteCacheProvider);
     final savedLang = cache.getSetting('language');
-    final lang = savedLang == 'en' ? AppLanguage.en : AppLanguage.ru;
+    final lang = savedLang == 'ru' ? AppLanguage.ru : AppLanguage.en;
 
     final themeMode = AppThemeMode.fromStorage(cache.getSetting('theme_mode'));
     VexumiColors.setActiveMode(themeMode);
@@ -138,6 +155,8 @@ class SettingsNotifier extends Notifier<SettingsState> {
     final interval = int.tryParse(cache.getSetting('autosave_seconds') ?? '');
     final monitor = double.tryParse(cache.getSetting('monitor_volume') ?? '');
     return SettingsState(
+      // Off unless the user has chosen otherwise, old profiles included.
+      aiDisabled: cache.getSetting('ai_disabled') != 'false',
       autosaveEnabled: cache.getSetting('autosave_enabled') != 'false',
       autosaveSeconds: SettingsState.autosaveIntervals.contains(interval)
           ? interval!
@@ -258,6 +277,11 @@ class SettingsNotifier extends Notifier<SettingsState> {
 
   void toggleProxyPlayback() {
     state = state.copyWith(useProxyPlayback: !state.useProxyPlayback);
+  }
+
+  void setAiDisabled(bool disabled) {
+    ref.read(sqliteCacheProvider).saveSetting('ai_disabled', '$disabled');
+    state = state.copyWith(aiDisabled: disabled);
   }
 
   void toggleAiPanel() {

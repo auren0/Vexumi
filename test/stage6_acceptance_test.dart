@@ -27,6 +27,7 @@ void main() {
     tmp = await Directory.systemTemp.createTemp('vexumi_stage6_accept_');
     cache = SqliteCacheService();
     await cache.init(overrideDirectory: tmp.path);
+    cache.saveSetting('ai_disabled', 'false');
     engine = EngineController(
       initialWidth: 640,
       initialHeight: 360,

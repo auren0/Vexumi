@@ -1018,7 +1018,6 @@ class _PublishQueueDialogState extends ConsumerState<PublishQueueDialog> {
               ),
             if (actions.isNotEmpty) Wrap(spacing: 4, children: actions),
             ExpansionTile(
-              tilePadding: EdgeInsets.zero,
               dense: true,
               title: Text(_tr('History', 'История')),
               children: [
@@ -1056,7 +1055,6 @@ class _PublishQueueDialogState extends ConsumerState<PublishQueueDialog> {
         for (final job in active) _jobTile(job, readOnly),
         if (finished.isNotEmpty)
           SwitchListTile(
-            contentPadding: EdgeInsets.zero,
             value: _showFinished,
             onChanged: (value) => setState(() => _showFinished = value),
             title: Text(

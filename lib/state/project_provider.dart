@@ -145,7 +145,18 @@ class ProjectNotifier extends Notifier<ProjectState> {
   int _recoveryRevision = 0;
   Future<bool>? _shutdown;
   bool _autosaveQueued = false;
+  bool _autosaveRetrying = false;
   bool _initialized = false;
+
+  /// A preview drag or slider is showing values that are not committed yet.
+  bool _previewActive = false;
+
+  /// "Immediately" gathers the changes of one frame into one write.
+  static const _immediateDelay = Duration(milliseconds: 16);
+
+  /// Pause before "Immediately" retries a failed write (a later edit retries
+  /// at once).
+  static const _immediateRetryDelay = Duration(seconds: 15);
 
   /// Monotonic editing revision. Every project mutation increments it.
   int _revision = 0;
@@ -195,6 +206,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
   void _invalidateProjectSession() {
     _projectSessionToken++;
     _autosaveQueued = false;
+    _previewActive = false;
     _cancelAutosaveTimers();
   }
 
@@ -2584,6 +2596,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void previewClipTransient(TimelineClip updated) {
+    _previewActive = true;
     state = state.copyWith(
       project: state.project.copyWith(
         clips: state.project.clips
@@ -2599,7 +2612,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
     TimelineClip after, {
     String? description,
   }) {
-    if (before == after) return;
+    _previewActive = false;
+    if (before == after) {
+      // Nothing changed, but an autosave may have waited for the gesture.
+      _scheduleAutosave();
+      return;
+    }
     _executeCommand(
       UpdateClipCommand(before: before, after: after, description: description),
     );
@@ -3130,6 +3148,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
       if (hadPendingSync) _syncEngine();
       // Panels held back during the drag catch up.
       state = state.copyWith();
+      _scheduleAutosave();
       return false;
     }
     commitClipUpdate(before, current,
@@ -3147,6 +3166,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
       _replaceClipInState(before);
     }
     _syncEngine();
+    _scheduleAutosave();
   }
 
   bool _cancelGestureSync() {
@@ -3338,6 +3358,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void undo() {
+    _previewActive = false;
     final before = state.project;
     final prev = _history.undo(state.project);
     if (prev == null) return;
@@ -3357,6 +3378,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void redo() {
+    _previewActive = false;
     final before = state.project;
     final next = _history.redo(state.project);
     if (next == null) return;
@@ -3608,6 +3630,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void _executeCommand(EditorCommand cmd) {
+    _previewActive = false;
     final before = state.project;
     final next = _history.perform(before, cmd);
     _bumpRevision();
@@ -3644,12 +3667,19 @@ class ProjectNotifier extends Notifier<ProjectState> {
     _autosaveDeadline?.cancel();
     _autosaveTimer = null;
     _autosaveDeadline = null;
+    _autosaveRetrying = false;
   }
+
+  bool get _isAutosaveImmediate =>
+      ref.read(settingsProvider).autosaveSeconds ==
+      SettingsState.autosaveImmediately;
+
+  bool get _isGestureActive => _previewActive || _gestureBefore != null;
 
   bool get _needsAutosave => _hasUnsavedChanges &&
       (state.project.filePath != null || _recoveryRevision != _revision);
 
-  void _scheduleAutosave() {
+  void _scheduleAutosave({bool afterFailure = false}) {
     final settings = ref.read(settingsProvider);
     if (!settings.autosaveEnabled || !_needsAutosave || _shutdown != null ||
         _autosaveQueued) {
@@ -3665,6 +3695,23 @@ class ProjectNotifier extends Notifier<ProjectState> {
       unawaited(_runAutosave(token, id));
     }
 
+    if (_isAutosaveImmediate) {
+      // The end of the gesture schedules the write.
+      if (_isGestureActive) return;
+      // Already due within this frame. Not restarted, so a stream of changes
+      // cannot postpone the write for ever.
+      if (_autosaveTimer != null && !_autosaveRetrying && !afterFailure) {
+        return;
+      }
+      _cancelAutosaveTimers();
+      _autosaveRetrying = afterFailure;
+      _autosaveTimer = Timer(
+        afterFailure ? _immediateRetryDelay : _immediateDelay,
+        start,
+      );
+      return;
+    }
+
     _autosaveTimer?.cancel();
     _autosaveTimer = Timer(interval, start);
     _autosaveDeadline ??= Timer(interval * 2, start);
@@ -3677,7 +3724,8 @@ class ProjectNotifier extends Notifier<ProjectState> {
   Future<void> _runAutosave(int token, String id) async {
     await _queueWrite(() async {
       if (!_isSessionValid(token, id) || !_needsAutosave ||
-          !ref.read(settingsProvider).autosaveEnabled || _shutdown != null) {
+          !ref.read(settingsProvider).autosaveEnabled || _shutdown != null ||
+          (_isAutosaveImmediate && _isGestureActive)) {
         return;
       }
       final path = state.project.filePath;
@@ -3698,7 +3746,9 @@ class ProjectNotifier extends Notifier<ProjectState> {
     });
     if (!_isSessionValid(token, id)) return;
     _autosaveQueued = false;
-    _scheduleAutosave();
+    _scheduleAutosave(
+      afterFailure: state.autosaveStatus == AutosaveStatus.failed,
+    );
   }
 
   Future<bool> _writeRecovery(int token, String id) async {

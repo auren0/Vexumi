@@ -20,6 +20,8 @@ Windows-видеоредактор. Flutter/Dart + Riverpod, SQLite (`sqlite3`),
 - Без Windows Service, скрытых процессов, wake timers без отдельного согласования.
 - Реальные внешние публикации — только с явного разрешения пользователя.
 - Заглушки только в изолированных тестах; тесты не ослаблять.
+- Не использовать `EdgeInsets.zero` (и другие нулевые отступы) в `ListTile`, `SwitchListTile`, `CheckboxListTile`, `RadioListTile`, `ExpansionTile`. Защита: `test/stage9_6_6_listtile_guard_test.dart`.
+- ИИ по умолчанию выключен (`ai_disabled`). Новая ИИ-функция скрывается в UI и проверяет настройку в точке запуска (`vexumi_ai_service.dart`).
 
 ## Проверки
 Системный Flutter 3.50.1 несовместим с проектом. Проверки — только на `C:\Users\auren\Documents\Dev\flutter-3.47.9\bin\flutter` (локальный клон тега 3.47.9, Engine 89c39edfdf).

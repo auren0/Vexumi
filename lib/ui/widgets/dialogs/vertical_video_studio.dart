@@ -612,7 +612,7 @@ class _VerticalVideoStudioState extends ConsumerState<_VerticalVideoStudio> {
         .openDerivedProject(_result(), originalId: widget.original.id);
     if (!mounted) return;
     if (opened) {
-      if (_generateSubtitles) {
+      if (_generateSubtitles && !ref.read(settingsProvider).aiDisabled) {
         unawaited(
           ref
               .read(vexumiAiProvider.notifier)
@@ -1016,14 +1016,15 @@ class _VerticalVideoStudioState extends ConsumerState<_VerticalVideoStudio> {
           value: _safeZones,
           onChanged: (value) => setState(() => _safeZones = value),
         ),
-        CompactSwitchTile(
-          title: _tr(
-            'Generate subtitles after opening',
-            'Создать субтитры после открытия',
+        if (!ref.watch(settingsProvider.select((v) => v.aiDisabled)))
+          CompactSwitchTile(
+            title: _tr(
+              'Generate subtitles after opening',
+              'Создать субтитры после открытия',
+            ),
+            value: _generateSubtitles,
+            onChanged: (value) => setState(() => _generateSubtitles = value),
           ),
-          value: _generateSubtitles,
-          onChanged: (value) => setState(() => _generateSubtitles = value),
-        ),
         const SizedBox(height: 6),
         Wrap(
           spacing: 8,
@@ -1256,9 +1257,13 @@ class _VerticalVideoStudioState extends ConsumerState<_VerticalVideoStudio> {
   @override
   Widget build(BuildContext context) {
     ref.watch(settingsProvider.select((state) => state.language));
+    final aiOff = ref.watch(
+      settingsProvider.select((state) => state.aiDisabled),
+    );
     final hasVisionProvider =
+        !aiOff &&
         ref.watch(vexumiAiProvider.select((state) => state.providerKind)) ==
-        AiProviderKind.openAiCompatible;
+            AiProviderKind.openAiCompatible;
     final colors = VexumiColors.of(context);
     final enabled = _sources.isNotEmpty && !_working;
     return PopScope(

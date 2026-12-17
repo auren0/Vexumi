@@ -1,5 +1,6 @@
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/l10n/app_localizations.dart';
@@ -21,8 +22,71 @@ class VideoPreviewPane extends ConsumerStatefulWidget {
 }
 
 class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
+  /// How close to the centre, in screen pixels, a dragged clip sticks to it.
+  static const double _snapDistancePx = 8;
+
   TimelineClip? _dragInitialClip;
   TimelineClip? _dragCurrentClip;
+
+  /// Where the pointer has put the clip, before snapping; snapping the stored
+  /// position itself would never let go of the centre.
+  double _dragRawX = 0;
+  double _dragRawY = 0;
+
+  /// Which axes are stuck at 0 right now (guide lines).
+  bool _snapX = false;
+  bool _snapY = false;
+
+  void _dragClipTo(DragUpdateDetails details, Size size) {
+    final cur = _dragCurrentClip;
+    if (cur == null || size.width <= 0 || size.height <= 0) return;
+    _dragRawX = (_dragRawX + details.delta.dx * 2.0 / size.width)
+        .clamp(-1.5, 1.5);
+    _dragRawY = (_dragRawY + details.delta.dy * 2.0 / size.height)
+        .clamp(-1.5, 1.5);
+    final free = HardwareKeyboard.instance.isAltPressed;
+    // A keyframed axis does not follow the drag, so it has nothing to snap.
+    final snapX =
+        !free &&
+        !cur.transform.posXTrack.isActive &&
+        _dragRawX.abs() <= _snapDistancePx * 2.0 / size.width;
+    final snapY =
+        !free &&
+        !cur.transform.posYTrack.isActive &&
+        _dragRawY.abs() <= _snapDistancePx * 2.0 / size.height;
+    final next = cur.copyWith(
+      transform: cur.transform.copyWith(
+        posX: snapX ? 0.0 : _dragRawX,
+        posY: snapY ? 0.0 : _dragRawY,
+      ),
+    );
+    _dragCurrentClip = next;
+    ref.read(projectProvider.notifier).previewClipTransient(next);
+    if (snapX != _snapX || snapY != _snapY) {
+      setState(() {
+        _snapX = snapX;
+        _snapY = snapY;
+      });
+    }
+  }
+
+  void _endClipDrag() {
+    final before = _dragInitialClip;
+    final after = _dragCurrentClip;
+    _dragInitialClip = null;
+    _dragCurrentClip = null;
+    if (before != null && after != null) {
+      ref
+          .read(projectProvider.notifier)
+          .commitClipUpdate(before, after, description: 'Reposition clip');
+    }
+    if (_snapX || _snapY) {
+      setState(() {
+        _snapX = false;
+        _snapY = false;
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -55,46 +119,14 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                                   selectedClip.kind != ClipKind.audio) {
                                 _dragInitialClip = selectedClip;
                                 _dragCurrentClip = selectedClip;
+                                _dragRawX = selectedClip.transform.posX;
+                                _dragRawY = selectedClip.transform.posY;
                               }
                             },
-                            onPanUpdate: (details) {
-                              final cur = _dragCurrentClip;
-                              if (cur == null ||
-                                  constraints.maxWidth <= 0 ||
-                                  constraints.maxHeight <= 0) {
-                                return;
-                              }
-                              final dxNorm = (details.delta.dx * 2.0) /
-                                  constraints.maxWidth;
-                              final dyNorm = (details.delta.dy * 2.0) /
-                                  constraints.maxHeight;
-                              final next = cur.copyWith(
-                                transform: cur.transform.copyWith(
-                                  posX: (cur.transform.posX + dxNorm)
-                                      .clamp(-1.5, 1.5),
-                                  posY: (cur.transform.posY + dyNorm)
-                                      .clamp(-1.5, 1.5),
-                                ),
-                              );
-                              _dragCurrentClip = next;
-                              ref
-                                  .read(projectProvider.notifier)
-                                  .previewClipTransient(next);
-                            },
-                            onPanEnd: (_) {
-                              if (_dragInitialClip != null &&
-                                  _dragCurrentClip != null) {
-                                ref
-                                    .read(projectProvider.notifier)
-                                    .commitClipUpdate(
-                                      _dragInitialClip!,
-                                      _dragCurrentClip!,
-                                      description: 'Reposition clip',
-                                    );
-                              }
-                              _dragInitialClip = null;
-                              _dragCurrentClip = null;
-                            },
+                            onPanUpdate: (details) =>
+                                _dragClipTo(details, constraints.biggest),
+                            onPanEnd: (_) => _endClipDrag(),
+                            onPanCancel: _endClipDrag,
                             child: Container(
                               decoration: BoxDecoration(
                                 color: Colors.black,
@@ -112,15 +144,40 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                                 ],
                               ),
                               clipBehavior: Clip.antiAlias,
-                              child: engine.textureId >= 0
-                                  ? Texture(
-                                      textureId: engine.textureId,
-                                      filterQuality: FilterQuality.medium,
-                                    )
-                                  : _HeadlessPreviewFallback(
-                                      clipCount: project.clips.length,
-                                      selectedClip: selectedClip,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  engine.textureId >= 0
+                                      ? Texture(
+                                          textureId: engine.textureId,
+                                          filterQuality: FilterQuality.medium,
+                                        )
+                                      : _HeadlessPreviewFallback(
+                                          clipCount: project.clips.length,
+                                          selectedClip: selectedClip,
+                                        ),
+                                  if (_snapX)
+                                    Center(
+                                      key: const ValueKey('snap-guide-x'),
+                                      child: IgnorePointer(
+                                        child: Container(
+                                          width: 1,
+                                          color: c.primary,
+                                        ),
+                                      ),
                                     ),
+                                  if (_snapY)
+                                    Center(
+                                      key: const ValueKey('snap-guide-y'),
+                                      child: IgnorePointer(
+                                        child: Container(
+                                          height: 1,
+                                          color: c.primary,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
                             ),
                           );
                         },

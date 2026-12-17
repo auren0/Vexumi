@@ -20,6 +20,7 @@ void main() {
     tmp = await Directory.systemTemp.createTemp('vexumi_ai_honesty_');
     cache = SqliteCacheService();
     await cache.init(overrideDirectory: tmp.path);
+    cache.saveSetting('ai_disabled', 'false');
     engine = EngineController(
       initialWidth: 320,
       initialHeight: 180,

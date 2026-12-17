@@ -350,6 +350,13 @@ class ProjectRepository {
     VideoProject project, {
     bool recovery = false,
   }) {
+    // "Immediately" saves after every edit; without a gap between them the
+    // few kept versions would all come from the last seconds of editing.
+    final backupSpacing =
+        _cacheService.getSetting('autosave_enabled') != 'false' &&
+            _cacheService.getSetting('autosave_seconds') == '0'
+        ? const Duration(seconds: 30)
+        : Duration.zero;
     final destination = File(path).absolute.path;
     final limit =
         (int.tryParse(_cacheService.getSetting('autosave_backups') ?? '') ?? 3)
@@ -367,6 +374,7 @@ class ProjectRepository {
         project,
         limit,
         recovery,
+        backupSpacing,
       ),
     );
   }
@@ -383,11 +391,14 @@ Future<void> _persistProjectSnapshot(
   VideoProject project,
   int limit,
   bool recovery,
+  Duration backupSpacing,
 ) async {
   final directory = Directory(backupPath);
   try {
     final source = File(path);
-    if (limit > 0 && await source.exists()) {
+    if (limit > 0 &&
+        await source.exists() &&
+        await _isBackupDue(directory, source, backupSpacing)) {
       final raw = await source.readAsString();
       final previous = jsonDecode(raw);
       if (previous is Map<String, dynamic> && previous['id'] == project.id) {
@@ -422,6 +433,23 @@ Future<void> _persistProjectSnapshot(
     data['recoveryWrittenAt'] = DateTime.now().toUtc().toIso8601String();
   }
   await _writeProjectFile(path, data);
+}
+
+/// Whether [source] is at least [spacing] newer than the latest backup, whose
+/// file name is the modification time of the version it holds.
+Future<bool> _isBackupDue(
+  Directory directory,
+  File source,
+  Duration spacing,
+) async {
+  if (spacing == Duration.zero || !await directory.exists()) return true;
+  var newest = 0;
+  await for (final entry in directory.list()) {
+    final version = int.tryParse(p.basenameWithoutExtension(entry.path)) ?? 0;
+    if (version > newest) newest = version;
+  }
+  final age = (await source.lastModified()).microsecondsSinceEpoch - newest;
+  return age >= spacing.inMicroseconds;
 }
 
 Future<void> _writeProjectFile(

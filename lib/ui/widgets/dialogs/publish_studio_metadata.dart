@@ -37,7 +37,6 @@ extension _PublishStudioMetadata on _PublishingCenterDialogState {
           ],
         ),
         CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
           dense: true,
           controlAffinity: ListTileControlAffinity.leading,
           value: _metadataReviewed,
