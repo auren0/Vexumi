@@ -590,12 +590,11 @@ struct VexEngine {
         auto snap = get_snapshot();
         const uint64_t render_tl_ver = snap ? snap->version : 0;
 
-        // Last-wins scrubbing: a newer seek_generation never discards an
-        // already-decoded frame. Only timeline/size/play/stop changes are hard
-        // staleness; long decodes for distant superseded seeks abort early.
+        // Last-wins scrubbing and editing: neither a newer seek_generation nor
+        // a newer timeline_version discards an already-in-flight frame. The
+        // dirty flag schedules the latest snapshot immediately after publish.
         auto is_hard_stale = [&]() -> bool {
           return stop_requested.load() || is_playing.load() ||
-                 timeline_version.load() != render_tl_ver ||
                  size_generation.load() != render_size_gen;
         };
 
@@ -667,15 +666,23 @@ struct VexEngine {
             host.mark_frame_available(host.host_context, texture_id);
           }
 
+          const bool tl_superseded = (timeline_version.load() != render_tl_ver);
+          if (tl_superseded) {
+            dirty_frame.store(true);
+          }
+
           bool more_seek_work = false;
           if (has_seek_work) {
             std::lock_guard<std::mutex> lock(seek_mu);
             more_seek_work = seek_coalescer.finish_render(
                 job_seek_gen, target_us, frame_is_exact, true, steady_now_us());
+          } else {
+            std::lock_guard<std::mutex> lock(seek_mu);
+            more_seek_work = seek_coalescer.has_pending_work();
           }
           if (more_seek_work) {
             dirty_frame.store(true);
-          } else if (is_seeking.load()) {
+          } else if (!tl_superseded && is_seeking.load()) {
             last_seek_latency_us.store(render_elapsed_us);
             seek_completed.fetch_add(1);
             is_seeking.store(false);
@@ -884,6 +891,49 @@ extern "C" VEXUMI_API bool vex_engine_preview_clip_geometry(
     clip->placement.height = geometry[7];
     // Let the current frame finish while dragging. The dirty flag schedules
     // the newest geometry without starving preview during rapid edits.
+    engine->snapshot_ptr = std::move(copy);
+    engine->last_timeline_json.clear();
+  }
+  if (engine->is_playing.load()) {
+    int64_t next_frame = 0;
+    {
+      std::lock_guard<std::mutex> lock(engine->clock_mu);
+      next_frame = engine->playback_grid.next_frame_index();
+    }
+    engine->restart_prefetch_session(next_frame);
+  }
+  engine->dirty_frame.store(true);
+  engine->notify_render();
+  return true;
+}
+
+extern "C" VEXUMI_API bool vex_engine_preview_clip_transform(
+    VexEngine* engine,
+    const char* clip_id,
+    const double transform[6]) {
+  if (!engine || !clip_id || !transform) return false;
+  for (size_t i = 0; i < 6; ++i) {
+    if (!std::isfinite(transform[i])) {
+      return false;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(engine->timeline_mu);
+    if (!engine->snapshot_ptr) return false;
+    auto copy =
+        std::make_shared<vexumi::TimelineSnapshot>(*engine->snapshot_ptr);
+    auto clip = std::find_if(
+        copy->clips.begin(), copy->clips.end(),
+        [clip_id](const vexumi::TimelineClip& c) { return c.id == clip_id; });
+    if (clip == copy->clips.end()) return false;
+    clip->transform.pos_x = transform[0];
+    clip->transform.pos_y = transform[1];
+    clip->transform.scale_x = transform[2];
+    clip->transform.scale_y = transform[3];
+    clip->transform.rotation_deg = transform[4];
+    clip->transform.opacity = transform[5];
+    // Keep timeline_version unchanged so any in-flight render finishes instead
+    // of being discarded; dirty_frame schedules the newest transform next.
     engine->snapshot_ptr = std::move(copy);
     engine->last_timeline_json.clear();
   }

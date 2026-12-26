@@ -61,7 +61,8 @@ class _VexumiAiPanelState extends ConsumerState<VexumiAiPanel> {
   @override
   Widget build(BuildContext context) {
     final aiState = ref.watch(vexumiAiProvider);
-    final projState = ref.watch(projectProvider);
+    final projState = ref.watch(projectProvider
+        .select(ref.read(projectProvider.notifier).settledState));
     final settings = ref.watch(settingsProvider);
     final s = AppStrings(settings.language);
     final isRu = s.isRu;

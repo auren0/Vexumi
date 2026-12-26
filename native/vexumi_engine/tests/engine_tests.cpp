@@ -1798,6 +1798,147 @@ int main() {
     std::cout << "Stage 9.6.7.3 seek coalescing unit tests: PASS\n";
   }
 
+  // Stage 9.6.7.4: Lightweight clip transform preview & non-discarding edits.
+  {
+    struct TransformHost {
+      std::atomic<int> published{0};
+      VexEngine* engine = nullptr;
+      VexEngineCopyPixelFrameFn copy_fn = nullptr;
+      void* copy_ctx = nullptr;
+    } th;
+
+    VexHostTextureCallbacks t_cbs{};
+    t_cbs.host_context = &th;
+    t_cbs.register_pixel_texture = [](void* ctx, VexEngineCopyPixelFrameFn fn,
+                                      void* fn_ctx) -> int64_t {
+      auto* h = static_cast<TransformHost*>(ctx);
+      h->copy_fn = fn;
+      h->copy_ctx = fn_ctx;
+      return 91;
+    };
+    t_cbs.mark_frame_available = [](void* ctx, int64_t) -> bool {
+      auto* h = static_cast<TransformHost*>(ctx);
+      if (h->copy_fn) {
+        const VexPixelFrame* pf = h->copy_fn(320, 180, h->copy_ctx);
+        if (pf && pf->release_cb) pf->release_cb(pf->release_ctx);
+      }
+      h->published.fetch_add(1);
+      return true;
+    };
+
+    vex_set_global_texture_host(&t_cbs);
+    VexEngine* tr_eng = vex_engine_create(320, 180, 32);
+    const nlohmann::json tr_tl = {
+        {"width", 320},
+        {"height", 180},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"tracks",
+         {{{"id", "v1"},
+           {"kind", "video"},
+           {"order", 0},
+           {"muted", false},
+           {"hidden", false},
+           {"volume", 1.0}},
+          {{"id", "t1"},
+           {"kind", "text"},
+           {"order", 1},
+           {"muted", false},
+           {"hidden", false},
+           {"volume", 1.0}}}},
+        {"clips",
+         {{{"id", "clip_bg"},
+           {"trackId", "v1"},
+           {"kind", "video"},
+           {"sourcePath", src_mp4},
+           {"audioSourcePath", src_mp4},
+           {"timelineStartUs", 0},
+           {"durationUs", 1200000},
+           {"sourceInUs", 0},
+           {"speed", 1.0},
+           {"volume", 0.5}},
+          {{"id", "clip_txt"},
+           {"trackId", "t1"},
+           {"kind", "text"},
+           {"timelineStartUs", 0},
+           {"durationUs", 1200000},
+           {"transform",
+            {{"posX", 0.0},
+             {"posY", 0.0},
+             {"scaleX", 1.0},
+             {"scaleY", 1.0},
+             {"rotationDeg", 0.0},
+             {"opacity", 1.0}}},
+           {"text",
+            {{"content", "DRAG"},
+             {"fontFamily", "Segoe UI"},
+             {"fontSize", 48.0},
+             {"colorArgb", 0xFFFFFFFF}}}}}},
+    };
+    const std::string tl_json = tr_tl.dump();
+    CHECK(vex_engine_sync_timeline_json(tr_eng, tl_json.c_str()),
+          "sync timeline for transform preview test");
+
+    std::vector<uint8_t> before_px(320 * 180 * 4);
+    std::vector<uint8_t> moved_px(320 * 180 * 4);
+    std::vector<uint8_t> restored_px(320 * 180 * 4);
+    CHECK(vex_engine_render_frame_bgra(tr_eng, 200000, 320, 180,
+                                       before_px.data()),
+          "render initial frame before transform preview");
+
+    const double bad_nan[6] = {std::numeric_limits<double>::quiet_NaN(), 0, 1,
+                               1, 0, 1};
+    CHECK(!vex_engine_preview_clip_transform(tr_eng, "clip_txt", bad_nan),
+          "reject non-finite transform preview");
+    const double valid_tr[6] = {0.5, -0.35, 1.0, 1.0, 0.0, 1.0};
+    CHECK(!vex_engine_preview_clip_transform(tr_eng, "missing_clip", valid_tr),
+          "reject missing clip in transform preview");
+    CHECK(vex_engine_preview_clip_transform(tr_eng, "clip_txt", valid_tr),
+          "apply lightweight transform preview");
+    CHECK(vex_engine_render_frame_bgra(tr_eng, 200000, 320, 180,
+                                       moved_px.data()),
+          "render frame after transform preview");
+    CHECK(before_px != moved_px,
+          "transform preview visibly moves rendered text clip");
+
+    // Re-syncing the original JSON must not be skipped after preview_transform
+    // cleared last_timeline_json.
+    CHECK(vex_engine_sync_timeline_json(tr_eng, tl_json.c_str()),
+          "re-sync original JSON after transform preview");
+    CHECK(vex_engine_render_frame_bgra(tr_eng, 200000, 320, 180,
+                                       restored_px.data()),
+          "render frame after re-syncing original JSON");
+    CHECK(restored_px == before_px,
+          "original JSON restores exact pixels after transform preview");
+
+    // Rapid burst of transform previews must not discard in-flight renders.
+    for (int i = 0; i < 40 && th.published.load() < 1; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    VexPlaybackState st_before{};
+    vex_engine_get_playback_state(tr_eng, &st_before);
+    const int pub_before = th.published.load();
+    for (int k = 0; k < 30; ++k) {
+      const double tr[6] = {-0.5 + k * 0.03, 0.2, 1.0, 1.0, 0.0, 1.0};
+      CHECK(vex_engine_preview_clip_transform(tr_eng, "clip_txt", tr),
+            "rapid transform preview succeeds");
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    for (int i = 0; i < 50 && th.published.load() <= pub_before; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    VexPlaybackState st_after{};
+    vex_engine_get_playback_state(tr_eng, &st_after);
+    CHECK(th.published.load() > pub_before,
+          "rapid transform previews publish updated frames");
+    CHECK(st_after.stale_frames_dropped == st_before.stale_frames_dropped,
+          "transform previews discard zero in-flight renders");
+
+    vex_engine_destroy(tr_eng);
+    vex_clear_global_texture_host();
+    std::cout << "Stage 9.6.7.4 transform preview unit tests: PASS\n";
+  }
+
   std::remove(src_mp4.c_str());
   std::remove(proxy_mp4.c_str());
   std::remove(thumb_png.c_str());

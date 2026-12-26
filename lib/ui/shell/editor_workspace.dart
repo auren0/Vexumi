@@ -107,6 +107,12 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
     }
 
     if (key == LogicalKeyboardKey.escape &&
+        ref.read(projectProvider.notifier).isPreviewDragActive) {
+      ref.read(projectProvider.notifier).cancelPreviewDrag();
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.escape &&
         ref.read(playbackProvider).isFullscreen) {
       ref.read(playbackProvider.notifier).toggleFullscreen();
       return KeyEventResult.handled;
@@ -131,14 +137,23 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
       return KeyEventResult.handled;
     }
     if (isCtrl && isShift && key == LogicalKeyboardKey.keyZ) {
+      if (ref.read(projectProvider.notifier).isPreviewDragActive) {
+        return KeyEventResult.handled;
+      }
       ref.read(projectProvider.notifier).redo();
       return KeyEventResult.handled;
     }
     if (isCtrl && key == LogicalKeyboardKey.keyZ) {
+      if (ref.read(projectProvider.notifier).isPreviewDragActive) {
+        return KeyEventResult.handled;
+      }
       ref.read(projectProvider.notifier).undo();
       return KeyEventResult.handled;
     }
     if (isCtrl && key == LogicalKeyboardKey.keyY) {
+      if (ref.read(projectProvider.notifier).isPreviewDragActive) {
+        return KeyEventResult.handled;
+      }
       ref.read(projectProvider.notifier).redo();
       return KeyEventResult.handled;
     }

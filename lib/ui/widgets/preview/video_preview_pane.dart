@@ -36,6 +36,41 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
   /// Which axes are stuck at 0 right now (guide lines).
   bool _snapX = false;
   bool _snapY = false;
+  bool _dragKeyHandlerAttached = false;
+
+  void _attachDragKeyHandler() {
+    if (_dragKeyHandlerAttached) return;
+    _dragKeyHandlerAttached = true;
+    HardwareKeyboard.instance.addHandler(_onDragKeyEvent);
+  }
+
+  void _detachDragKeyHandler() {
+    if (!_dragKeyHandlerAttached) return;
+    _dragKeyHandlerAttached = false;
+    HardwareKeyboard.instance.removeHandler(_onDragKeyEvent);
+  }
+
+  bool _onDragKeyEvent(KeyEvent event) {
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.escape &&
+        _dragInitialClip != null) {
+      _cancelClipDrag();
+      return true;
+    }
+    return false;
+  }
+
+  void _startClipDrag() {
+    final selectedId = ref.read(playbackProvider).selectedClipId;
+    final clip = ref.read(projectProvider).project.clipById(selectedId);
+    if (clip == null || clip.kind == ClipKind.audio) return;
+    if (!ref.read(projectProvider.notifier).beginPreviewDrag(clip.id)) return;
+    _dragInitialClip = clip;
+    _dragCurrentClip = clip;
+    _dragRawX = clip.transform.posX;
+    _dragRawY = clip.transform.posY;
+    _attachDragKeyHandler();
+  }
 
   void _dragClipTo(DragUpdateDetails details, Size size) {
     final cur = _dragCurrentClip;
@@ -61,7 +96,7 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
       ),
     );
     _dragCurrentClip = next;
-    ref.read(projectProvider.notifier).previewClipTransient(next);
+    ref.read(projectProvider.notifier).updatePreviewDrag(next);
     if (snapX != _snapX || snapY != _snapY) {
       setState(() {
         _snapX = snapX;
@@ -71,14 +106,30 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
   }
 
   void _endClipDrag() {
+    _detachDragKeyHandler();
     final before = _dragInitialClip;
-    final after = _dragCurrentClip;
     _dragInitialClip = null;
     _dragCurrentClip = null;
-    if (before != null && after != null) {
+    if (before != null) {
       ref
           .read(projectProvider.notifier)
-          .commitClipUpdate(before, after, description: 'Reposition clip');
+          .commitPreviewDrag(description: 'Reposition clip');
+    }
+    if (_snapX || _snapY) {
+      setState(() {
+        _snapX = false;
+        _snapY = false;
+      });
+    }
+  }
+
+  void _cancelClipDrag() {
+    _detachDragKeyHandler();
+    final before = _dragInitialClip;
+    _dragInitialClip = null;
+    _dragCurrentClip = null;
+    if (before != null) {
+      ref.read(projectProvider.notifier).cancelPreviewDrag();
     }
     if (_snapX || _snapY) {
       setState(() {
@@ -89,9 +140,23 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
   }
 
   @override
+  void dispose() {
+    _detachDragKeyHandler();
+    if (_dragInitialClip != null) {
+      _dragInitialClip = null;
+      _dragCurrentClip = null;
+      ref.read(projectProvider.notifier).cancelPreviewDrag();
+    }
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final engine = ref.watch(engineControllerProvider);
-    final project = ref.watch(projectProvider).project;
+    final project = ref
+        .watch(projectProvider
+            .select(ref.read(projectProvider.notifier).settledState))
+        .project;
     final playbackState = ref.watch(playbackProvider);
     final playbackNotifier = ref.read(playbackProvider.notifier);
     final settings = ref.watch(settingsProvider);
@@ -114,15 +179,7 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                       child: LayoutBuilder(
                         builder: (ctx, constraints) {
                           return GestureDetector(
-                            onPanStart: (_) {
-                              if (selectedClip != null &&
-                                  selectedClip.kind != ClipKind.audio) {
-                                _dragInitialClip = selectedClip;
-                                _dragCurrentClip = selectedClip;
-                                _dragRawX = selectedClip.transform.posX;
-                                _dragRawY = selectedClip.transform.posY;
-                              }
-                            },
+                            onPanStart: (_) => _startClipDrag(),
                             onPanUpdate: (details) =>
                                 _dragClipTo(details, constraints.biggest),
                             onPanEnd: (_) => _endClipDrag(),

@@ -240,12 +240,14 @@ class _AppRootShellState extends ConsumerState<AppRootShell> {
 
   @override
   Widget build(BuildContext context) {
-    final projState = ref.watch(projectProvider);
-    final settings = ref.watch(settingsProvider);
-    final s = AppStrings(settings.language);
+    final shell = ref.watch(projectProvider.select(
+      (st) => (isEditorOpen: st.isEditorOpen, recovery: st.recoveryCandidate),
+    ));
+    final language = ref.watch(settingsProvider.select((s) => s.language));
+    final s = AppStrings(language);
     final c = VexumiColors.of(context);
 
-    final recovery = projState.recoveryCandidate;
+    final recovery = shell.recovery;
     if (recovery != null && !_recoveryDialogShown) {
       _recoveryDialogShown = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -293,7 +295,7 @@ class _AppRootShellState extends ConsumerState<AppRootShell> {
       });
     }
 
-    if (projState.isEditorOpen) {
+    if (shell.isEditorOpen) {
       return const EditorWorkspace();
     }
     return const MainMenuScreen();

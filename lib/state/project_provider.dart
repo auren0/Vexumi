@@ -150,6 +150,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
 
   /// A preview drag or slider is showing values that are not committed yet.
   bool _previewActive = false;
+  TimelineClip? _previewDragBefore;
+  ProjectState? _previewSettled;
+  int? _previewSyncFrameId;
+  TimelineClip? _pendingPreviewClip;
+  TimelineClip? _pendingPreviewBaseline;
+  bool _previewSentToEngine = false;
 
   /// "Immediately" gathers the changes of one frame into one write.
   static const _immediateDelay = Duration(milliseconds: 16);
@@ -206,7 +212,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
   void _invalidateProjectSession() {
     _projectSessionToken++;
     _autosaveQueued = false;
+    _cancelPreviewSync();
     _previewActive = false;
+    _previewDragBefore = null;
+    _previewSettled = null;
+    _previewSentToEngine = false;
     _cancelAutosaveTimers();
   }
 
@@ -2596,15 +2606,88 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void previewClipTransient(TimelineClip updated) {
+    final prev = state.project.clipById(updated.id);
     _previewActive = true;
-    state = state.copyWith(
-      project: state.project.copyWith(
-        clips: state.project.clips
-            .map((c) => c.id == updated.id ? updated : c)
-            .toList(),
-      ),
+    _replaceClipInState(updated);
+    _schedulePreviewSync(updated, baseline: prev);
+  }
+
+  bool get isPreviewDragActive => _previewDragBefore != null;
+
+  /// Starts a preview-surface drag gesture on [clipId]: intermediate positions
+  /// update the engine at most once per frame through the lightweight
+  /// transform FFI path without full JSON serialization or rebuilding settled
+  /// panels; release commits one Undo step with full sync, Esc cancels.
+  bool beginPreviewDrag(String clipId) {
+    if (_previewDragBefore != null) commitPreviewDrag();
+    final clip = _editableClip(clipId);
+    if (clip == null) return false;
+    _previewDragBefore = clip;
+    _previewSettled = state;
+    _previewActive = true;
+    _previewSentToEngine = false;
+    return true;
+  }
+
+  /// Updates the clip during an active preview-surface drag without adding an
+  /// Undo step. Engine updates are coalesced to at most once per UI frame.
+  void updatePreviewDrag(TimelineClip updated) {
+    final before = _previewDragBefore;
+    if (before == null || before.id != updated.id) return;
+    _replaceClipInState(updated);
+    _schedulePreviewSync(updated, baseline: before);
+  }
+
+  /// Ends the preview-surface drag as a single Undo step and performs a full
+  /// timeline sync on release.
+  bool commitPreviewDrag({String? description}) {
+    final before = _previewDragBefore;
+    if (before == null) return false;
+    _previewDragBefore = null;
+    _previewSettled = null;
+    _previewActive = false;
+    final hadPendingSync = _cancelPreviewSync();
+    final sentToEngine = _previewSentToEngine;
+    _previewSentToEngine = false;
+    final current = state.project.clipById(before.id);
+    final unchanged = current == null ||
+        identical(current, before) ||
+        (_onlyBaseTransformChanged(before, current) &&
+            _sameBaseTransform(before.transform, current.transform));
+    if (unchanged) {
+      if (current != null && !identical(current, before)) {
+        _replaceClipInState(before);
+      } else {
+        // Panels held back during the drag catch up.
+        state = state.copyWith();
+      }
+      if (hadPendingSync || sentToEngine) {
+        _syncEngine();
+      }
+      _scheduleAutosave();
+      return false;
+    }
+    commitClipUpdate(
+      before,
+      current,
+      description: description ?? 'Reposition clip',
     );
+    return true;
+  }
+
+  /// Rolls back an active preview-surface drag (e.g. Esc) without creating an
+  /// Undo step and performs a full engine sync to restore the original frame.
+  void cancelPreviewDrag() {
+    final before = _previewDragBefore;
+    if (before == null) return;
+    _previewDragBefore = null;
+    _previewSettled = null;
+    _previewActive = false;
+    _cancelPreviewSync();
+    _previewSentToEngine = false;
+    _replaceClipInState(before);
     _syncEngine();
+    _scheduleAutosave();
   }
 
   void commitClipUpdate(
@@ -2612,8 +2695,14 @@ class ProjectNotifier extends Notifier<ProjectState> {
     TimelineClip after, {
     String? description,
   }) {
+    _cancelPreviewSync();
+    _previewDragBefore = null;
+    _previewSettled = null;
     _previewActive = false;
+    final sentToEngine = _previewSentToEngine;
+    _previewSentToEngine = false;
     if (before == after) {
+      if (sentToEngine) _syncEngine();
       // Nothing changed, but an autosave may have waited for the gesture.
       _scheduleAutosave();
       return;
@@ -2622,6 +2711,106 @@ class ProjectNotifier extends Notifier<ProjectState> {
       UpdateClipCommand(before: before, after: after, description: description),
     );
   }
+
+  SchedulerBinding? _tryScheduler() {
+    try {
+      return SchedulerBinding.instance;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _schedulePreviewSync(TimelineClip updated, {TimelineClip? baseline}) {
+    _pendingPreviewClip = updated;
+    _pendingPreviewBaseline ??= baseline;
+    final scheduler = _tryScheduler();
+    if (scheduler == null) {
+      final clip = _pendingPreviewClip!;
+      final base = _pendingPreviewBaseline;
+      _pendingPreviewClip = null;
+      _pendingPreviewBaseline = null;
+      _flushPreviewClipToEngine(clip, base);
+      return;
+    }
+    if (_previewSyncFrameId != null) return;
+    _previewSyncFrameId = scheduler.scheduleFrameCallback((_) {
+      _previewSyncFrameId = null;
+      final clip = _pendingPreviewClip;
+      final base = _pendingPreviewBaseline;
+      _pendingPreviewClip = null;
+      _pendingPreviewBaseline = null;
+      if (clip != null) {
+        _flushPreviewClipToEngine(clip, base);
+      }
+    });
+    scheduler.ensureVisualUpdate();
+  }
+
+  bool _cancelPreviewSync() {
+    final id = _previewSyncFrameId;
+    final hadPending = id != null || _pendingPreviewClip != null;
+    _previewSyncFrameId = null;
+    _pendingPreviewClip = null;
+    _pendingPreviewBaseline = null;
+    if (id != null) {
+      _tryScheduler()?.cancelFrameCallbackWithId(id);
+    }
+    return hadPending;
+  }
+
+  void _flushPreviewClipToEngine(TimelineClip clip, TimelineClip? baseline) {
+    if (!ref.mounted) return;
+    if (baseline != null && _onlyBaseTransformChanged(baseline, clip)) {
+      debugEngineTransformPreviewCount++;
+      _previewSentToEngine = true;
+      final engine = ref.read(engineControllerProvider);
+      if (!engine.isNativeReady) return;
+      if (engine.previewClipTransform(clip.id, clip.transform)) {
+        return;
+      }
+    }
+    _syncEngine();
+  }
+
+  static bool _onlyBaseTransformChanged(TimelineClip a, TimelineClip b) {
+    return a.id == b.id &&
+        a.trackId == b.trackId &&
+        a.kind == b.kind &&
+        a.name == b.name &&
+        a.assetId == b.assetId &&
+        a.timelineStartUs == b.timelineStartUs &&
+        a.durationUs == b.durationUs &&
+        a.sourceInUs == b.sourceInUs &&
+        a.maxSourceDurationUs == b.maxSourceDurationUs &&
+        a.speed == b.speed &&
+        a.volume == b.volume &&
+        a.videoOnly == b.videoOnly &&
+        a.fadeInUs == b.fadeInUs &&
+        a.fadeOutUs == b.fadeOutUs &&
+        identical(a.crop, b.crop) &&
+        identical(a.placement, b.placement) &&
+        identical(a.effects, b.effects) &&
+        identical(a.transitionIn, b.transitionIn) &&
+        identical(a.transitionOut, b.transitionOut) &&
+        identical(a.textData, b.textData) &&
+        a.linkedGroupId == b.linkedGroupId &&
+        a.unlinked == b.unlinked &&
+        a.groupId == b.groupId &&
+        identical(a.transform.posXTrack, b.transform.posXTrack) &&
+        identical(a.transform.posYTrack, b.transform.posYTrack) &&
+        identical(a.transform.scaleXTrack, b.transform.scaleXTrack) &&
+        identical(a.transform.scaleYTrack, b.transform.scaleYTrack) &&
+        identical(a.transform.rotationTrack, b.transform.rotationTrack) &&
+        identical(a.transform.opacityTrack, b.transform.opacityTrack);
+  }
+
+  static bool _sameBaseTransform(ClipTransform a, ClipTransform b) =>
+      a.posX == b.posX &&
+      a.posY == b.posY &&
+      a.scaleX == b.scaleX &&
+      a.scaleY == b.scaleY &&
+      a.rotationDeg == b.rotationDeg &&
+      a.opacity == b.opacity;
 
   /// Computes a frame-snapped (for video/image/text clips) clip-local offset in
   /// `[0, clip.durationUs]` for [atTimelineUs] (defaulting to current playhead).
@@ -3109,17 +3298,23 @@ class ProjectNotifier extends Notifier<ProjectState> {
 
   ProjectState? _gestureSettled;
 
-  /// [current] for panels that show nothing a keyframe drag changes: while a
-  /// drag runs they get the state from before it, so they are not rebuilt on
-  /// every step (too slow for a frame on a project with ~200 clips).
+  /// [current] for panels that show nothing a keyframe or preview-surface drag
+  /// changes: while a drag runs they get the state from before it, so they are
+  /// not rebuilt on every step (too slow for a frame on a project with ~200 clips).
   ProjectState settledState(ProjectState current) {
-    final settled = _gestureSettled;
-    if (_gestureBefore == null ||
-        settled == null ||
-        settled.project.id != current.project.id) {
-      return current;
+    if (_gestureBefore != null) {
+      final settled = _gestureSettled;
+      if (settled != null && settled.project.id == current.project.id) {
+        return settled;
+      }
     }
-    return settled;
+    if (_previewDragBefore != null) {
+      final settled = _previewSettled;
+      if (settled != null && settled.project.id == current.project.id) {
+        return settled;
+      }
+    }
+    return current;
   }
 
   /// Shows [updated] (same clip as the gesture) without history. The
@@ -3358,7 +3553,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void undo() {
+    _cancelPreviewSync();
+    _previewDragBefore = null;
+    _previewSettled = null;
     _previewActive = false;
+    _previewSentToEngine = false;
     final before = state.project;
     final prev = _history.undo(state.project);
     if (prev == null) return;
@@ -3378,7 +3577,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void redo() {
+    _cancelPreviewSync();
+    _previewDragBefore = null;
+    _previewSettled = null;
     _previewActive = false;
+    _previewSentToEngine = false;
     final before = state.project;
     final next = _history.redo(state.project);
     if (next == null) return;
@@ -3630,7 +3833,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void _executeCommand(EditorCommand cmd) {
+    _cancelPreviewSync();
+    _previewDragBefore = null;
+    _previewSettled = null;
     _previewActive = false;
+    _previewSentToEngine = false;
     final before = state.project;
     final next = _history.perform(before, cmd);
     _bumpRevision();
@@ -3644,10 +3851,14 @@ class ProjectNotifier extends Notifier<ProjectState> {
     _scheduleAutosave();
   }
 
-  /// Number of timeline syncs requested from the engine (tests and
-  /// performance checks: a keyframe gesture must sync at most once a frame).
+  /// Number of full timeline JSON syncs requested from the engine (tests and
+  /// performance checks: a gesture must sync at most once a frame).
   @visibleForTesting
   int debugEngineSyncCount = 0;
+
+  /// Number of lightweight single-clip transform previews sent to the engine.
+  @visibleForTesting
+  int debugEngineTransformPreviewCount = 0;
 
   void _syncEngine() {
     if (!ref.mounted) return;

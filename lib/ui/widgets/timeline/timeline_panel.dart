@@ -3205,7 +3205,10 @@ class _TrackLane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final project = ref.watch(projectProvider).project;
+    final project = ref
+        .watch(projectProvider
+            .select(ref.read(projectProvider.notifier).settledState))
+        .project;
     final c = VexumiColors.of(context);
 
     return DragTarget<Object>(

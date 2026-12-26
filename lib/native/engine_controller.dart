@@ -166,6 +166,27 @@ class EngineController {
     }
   }
 
+  bool previewClipTransform(String clipId, ClipTransform transform) {
+    if (!isNativeReady) return false;
+    final id = clipId.toNativeUtf8();
+    final values = calloc<Double>(6);
+    try {
+      values
+        ..[0] = transform.posX
+        ..[1] = transform.posY
+        ..[2] = transform.scaleX
+        ..[3] = transform.scaleY
+        ..[4] = transform.rotationDeg
+        ..[5] = transform.opacity;
+      return _bindings!.previewClipTransform(_handle, id, values);
+    } on ArgumentError {
+      return false;
+    } finally {
+      calloc.free(values);
+      calloc.free(id);
+    }
+  }
+
   void play() {
     if (!isNativeReady) return;
     _bindings!.play(_handle);
