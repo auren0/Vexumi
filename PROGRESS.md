@@ -272,3 +272,17 @@
 
 - `lib/integrations/oauth_pkce_helper.dart`: генерация `code_verifier` (64 символа RFC 7636) и `state` (32 символа) уже использовала криптостойкий `Random.secure()`, но `sha256Bytes` использовал FFI `bcrypt.dll` только на Windows и содержал небезопасную заглушку `return input` на других ОС. Заменено на `package:crypto` (`sha256.convert`), работающий одинаково и без FFI на всех платформах.
 - Добавлен `test/oauth_pkce_helper_test.dart` (векторы FIPS 180-4, вектор RFC 7636 Appendix B, формат и уникальность `code_verifier`/`code_challenge`/`state`).
+
+## 9.6.7.1 — GPU-синхронизация публикации кадра и защита буферов (ветка `stage-9.6.7`, 2026-12-26)
+
+- **Реализация:** `native/vexumi_engine/src/platform/windows/gpu_compositor_d3d11.{hpp,cpp}`, `native/vexumi_engine/src/core/surface_ring_policy.hpp`.
+  - Перед публикацией кадра движок отвязывает RTV и ждёт завершения GPU через `ID3D11Fence` + `ID3D11DeviceContext4::Signal` + `SetEventOnCompletion` (D3D11.4), с запасным путём `D3D11_QUERY_EVENT` (`D3D11_ASYNC_GETDATA_DONOTFLUSH`). Ожидание идёт без удержания `state_mu_`, поэтому `acquire_front_surface` на raster-потоке Flutter не блокируется.
+  - Кольцо поверхностей расширено до 4 буферов (`kTargetCount = 4`), выбор слота (`select_back_surface_slot`) не перезаписывает `front_index_`, последний выданный Flutter слот (`last_acquired_index_`, даже после мгновенного `release_callback`), и слоты с `active_readers > 0`; среди свободных выбирается LRU с обновлением порядка при публикации и выдаче. Ресайз рендерит первый кадр в новые цели до атомарной замены `targets_`.
+- **Замеры (profile AOT, 1080p 300 Гц, захват `ddagrab` 300 fps, изолированный профиль, синтетика со штрихкодом):**
+  - 4K60 H.264 воспроизведение 12 с: **0** тёмных кадров (Impeller и Skia; было 20 до 387 мс на Impeller и 32 на Skia), `min_luma = 81.7`.
+  - 4K60 перетаскивание текста 4 с (531 событие указателя, 411 кадров движка): **0** тёмных кадров (было 34); Flutter `raster` p50/p95 **3,14 / 3,55 мс**, `total` p95 **10,34 мс** (было `build+raster` p95 13–15 мс).
+  - Одиночная перемотка (4K60 GOP 120 и 1080p60 GOP 600, удержание 2,5 с без перерисовки UI): **0** тёмных кадров / **0 мс** чёрного (было 1,44–1,5 с чёрного).
+  - 1080p60 H.264 воспроизведение 12 с (Impeller): **57,0 fps** (было 57,1), пропущено **38** кадров на экране (было 37), **85,6 %** в `16,7 ± 4 мс` (было 86,7 %), p50 **16,67 мс**, p95 **23,33 мс**, **0** тёмных кадров; регрессии темпа нет (остаток — П2, этап 9.6.7.2).
+- **Проверки:** `vexumi_engine_tests` (standalone и Release-дерево, включая новые юнит-тесты `select_back_surface_slot` и D3D11 fence / immediate-release ownership тест) — PASS (паритет 9468, max = 0); `flutter analyze` — чисто; `flutter test` — 262/262; `flutter build windows --release` (`lib/main.dart`) — PASS, SHA-256 `vexumi_engine.dll` совпадает (`9B0E7F07…`).
+- **Не проверено:** fallback-ветка `D3D11_QUERY_EVENT` на железе без D3D11.4, HEVC 1080p60, качество Full и реальные пользовательские медиафайлы.
+- **Следующее действие:** 9.6.7.2 (ровный такт по сетке кадров, опережающее декодирование, `sws_scale` в размер превью без лишней копии).

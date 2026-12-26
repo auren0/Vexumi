@@ -1,6 +1,7 @@
 #include "vexumi_engine.h"
 
 #include "core/audio_mixer.hpp"
+#include "core/surface_ring_policy.hpp"
 #include "core/timeline_model.hpp"
 #include "keyframe_curve_tests.hpp"
 
@@ -469,6 +470,67 @@ int check_vertical_exports(VexEngine* engine, nlohmann::json timeline,
 int main() {
   namespace fs = std::filesystem;
   if (run_keyframe_curve_tests() != 0) return 1;
+
+  // Deterministic unit tests for GPU surface ring ownership (9.6.7.1)
+  {
+    using vexumi::SurfaceSlotState;
+    using vexumi::select_back_surface_slot;
+
+    // 1. Initial frame before any valid frame picks slot 0.
+    SurfaceSlotState slots[4]{};
+    CHECK(select_back_surface_slot(slots, 4, false, 0, -1) == 0,
+          "initial back target selects slot 0");
+
+    // 2. After publishing slot 0 and Flutter acquiring + immediately releasing
+    //    (active_readers == 0, last_acquired == 0), rapid renders must never
+    //    overwrite front OR last_acquired.
+    uint64_t seq = 1;
+    slots[0].last_used_seq = seq++;
+    int front = 0;
+    int last_acquired = 0;
+    slots[0].last_used_seq = seq++;  // acquire bump, active_readers stays 0
+    for (int iter = 0; iter < 50; ++iter) {
+      const int back =
+          select_back_surface_slot(slots, 4, true, front, last_acquired);
+      CHECK(back >= 0 && back < 4, "back slot in range");
+      CHECK(back != front, "back slot never overwrites front");
+      CHECK(back != last_acquired,
+            "back slot never overwrites last_acquired even with 0 active_readers");
+      slots[back].last_used_seq = seq++;
+      front = back;
+    }
+
+    // 3. Simultaneous active reader + last_acquired + front leaves 4th slot.
+    SurfaceSlotState busy[4] = {
+        {1, 10},  // slot 0: active reader held
+        {0, 20},  // slot 1: last_acquired (released immediately)
+        {0, 30},  // slot 2: current front
+        {0, 25},  // slot 3: free
+    };
+    CHECK(select_back_surface_slot(busy, 4, true, 2, 1) == 3,
+          "4th slot chosen when front, last_acquired, and active_reader occupy 3");
+
+    // 4. LRU avoids recently acquired previous slot when Flutter advances.
+    SurfaceSlotState lru[4] = {
+        {0, 50},  // slot 0: acquired just before current front
+        {0, 52},  // slot 1: current front & last_acquired
+        {0, 10},  // slot 2: oldest unused
+        {0, 15},  // slot 3: older unused
+    };
+    CHECK(select_back_surface_slot(lru, 4, true, 1, 1) == 2,
+          "LRU picks least recently used slot");
+
+    // 5. Fallback still protects front when all non-front slots have active readers.
+    SurfaceSlotState all_readers[4] = {
+        {1, 12},
+        {0, 40},  // front
+        {1, 8},   // oldest reader
+        {1, 15},
+    };
+    CHECK(select_back_surface_slot(all_readers, 4, true, 1, 0) == 2,
+          "fallback still protects front and chooses oldest non-front slot");
+    std::cout << "Surface ring ownership unit tests: PASS\n";
+  }
   const fs::path tmp_dir = fs::temp_directory_path() / "vexumi_tests";
   fs::create_directories(tmp_dir);
   const std::string src_mp4 = (tmp_dir / "input_fixture.mp4").string();
@@ -1049,6 +1111,77 @@ int main() {
     const double mean_error = static_cast<double>(distance) / cpu_pixels.size();
     std::cout << "Vertical CPU/D3D11 mean channel error: " << mean_error << "\n";
     CHECK(mean_error < 3.0, "vertical CPU/D3D11 pixel parity within 3 levels");
+    // Regression (9.6.7.1): Flutter immediate-release protection & cross-device
+    // GPU fence visibility. Acquire a frame and IMMEDIATELY call release_cb
+    // (as Flutter's external_texture_d3d.cc does before ANGLE samples it), then
+    // render multiple new solid/video frames; verify the released last_acquired
+    // handle is NOT overwritten while Flutter hasn't acquired a newer frame.
+    {
+      vex_engine_pause(gpu_eng);
+      vex_engine_set_preview_size(gpu_eng, 320, 180);
+      nlohmann::json bg_red = {
+          {"width", 320}, {"height", 180}, {"fpsNum", 30}, {"fpsDen", 1},
+          {"backgroundArgb", uint32_t{0xFFE02020}},
+          {"tracks", nlohmann::json::array()},
+          {"clips", nlohmann::json::array()},
+      };
+      const int notif_red = host.notified.load();
+      CHECK(vex_engine_sync_timeline_json(gpu_eng, bg_red.dump().c_str()),
+            "sync red background timeline for last_acquired protection test");
+      for (int i = 0; i < 60 && host.notified.load() <= notif_red; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      CHECK(host.notified.load() > notif_red, "red background frame published");
+
+      const VexGpuFrame* acq = host.cb(320, 180, host.ud);
+      CHECK(acq != nullptr && acq->handle != nullptr,
+            "acquire red front handle");
+      HANDLE last_acq_handle = acq->handle;
+      // Release immediately (active_readers drops to 0, mimicking Flutter).
+      if (acq->release_cb) acq->release_cb(acq->release_ctx);
+
+      // Render 8 distinct green/blue frames without calling host.cb again.
+      for (int k = 0; k < 8; ++k) {
+        nlohmann::json bg_other = bg_red;
+        bg_other["backgroundArgb"] =
+            (k % 2 == 0) ? uint32_t{0xFF20E020} : uint32_t{0xFF2020E0};
+        const int before = host.notified.load();
+        CHECK(vex_engine_sync_timeline_json(gpu_eng, bg_other.dump().c_str()),
+              "sync subsequent solid frame");
+        for (int i = 0; i < 60 && host.notified.load() <= before; ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        CHECK(host.notified.load() > before, "subsequent solid frame published");
+      }
+
+      // The previously acquired red handle must still contain red pixels on
+      // a separate D3D11 device (never overwritten despite 8 new frames).
+      std::vector<uint8_t> old_px;
+      int old_nb = 0;
+      CHECK(readback_shared_d3d11_texture_non_black(
+                last_acq_handle, 320, 180, &old_nb, &old_px),
+            "readback last_acquired shared handle after 8 renders");
+      const auto* mid_old = pixel_at(old_px, 320, 180, 0.5, 0.5);
+      CHECK(mid_old[2] > 200 && mid_old[1] < 60 && mid_old[0] < 60,
+            "last_acquired GPU surface preserved red pixels after immediate release");
+
+      // And the latest published front surface must be blue (k=7) and distinct.
+      const VexGpuFrame* cur_blue = host.cb(320, 180, host.ud);
+      CHECK(cur_blue != nullptr && cur_blue->handle != nullptr &&
+                cur_blue->handle != last_acq_handle,
+            "newest front handle differs from protected last_acquired handle");
+      std::vector<uint8_t> new_px;
+      int new_nb = 0;
+      CHECK(readback_shared_d3d11_texture_non_black(
+                cur_blue->handle, 320, 180, &new_nb, &new_px),
+            "readback latest GPU surface immediately after notification");
+      if (cur_blue->release_cb) cur_blue->release_cb(cur_blue->release_ctx);
+      const auto* mid_new = pixel_at(new_px, 320, 180, 0.5, 0.5);
+      CHECK(mid_new[0] > 200 && mid_new[1] < 60 && mid_new[2] < 60,
+            "latest GPU surface immediately visible as blue on separate D3D11 device");
+      std::cout << "D3D11 GPU fence & immediate-release ownership test: PASS\n";
+    }
+
     vex_engine_destroy(gpu_eng);
     vex_clear_global_texture_host();
     CHECK(host.unregistered.load(), "GPU texture unregistered on engine destroy");

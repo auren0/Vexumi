@@ -3,8 +3,11 @@
 #if defined(_WIN32)
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+
+#include "core/surface_ring_policy.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -126,16 +129,38 @@ void release_gpu_surface_ctx(void* ctx) {
 GpuCompositorD3D11::~GpuCompositorD3D11() { shutdown(); }
 
 void GpuCompositorD3D11::shutdown() {
-  std::lock_guard<std::mutex> lock(mu_);
-  for (auto& s : targets_) {
-    s.rtv.Reset();
-    s.texture.Reset();
-    s.shared_handle = nullptr;
-    s.active_readers.reset();
-    s.last_render_seq = 0;
+  std::lock_guard<std::mutex> render_lock(render_mu_);
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    for (auto& s : targets_) {
+      s.rtv.Reset();
+      s.texture.Reset();
+      s.shared_handle = nullptr;
+      s.active_readers.reset();
+      s.last_used_seq = 0;
+    }
+    ready_ = false;
+    using_fence_sync_ = false;
+    has_valid_frame_ = false;
+    width_ = 0;
+    height_ = 0;
+    front_index_ = 0;
+    last_acquired_index_ = -1;
+    use_seq_ = 0;
   }
+  event_query_.Reset();
+  fence_.Reset();
+  if (fence_event_) {
+    CloseHandle(fence_event_);
+    fence_event_ = nullptr;
+  }
+  fence_value_ = 0;
+  ctx4_.Reset();
+  device5_.Reset();
   upload_srv_.Reset();
   upload_tex_.Reset();
+  upload_w_ = 0;
+  upload_h_ = 0;
   alpha_blend_.Reset();
   sampler_.Reset();
   cb_.Reset();
@@ -145,14 +170,128 @@ void GpuCompositorD3D11::shutdown() {
   vs_.Reset();
   ctx_.Reset();
   device_.Reset();
-  ready_ = false;
-  has_valid_frame_ = false;
+}
+
+bool GpuCompositorD3D11::create_sync_objects() {
+  event_query_.Reset();
+  fence_.Reset();
+  if (fence_event_) {
+    CloseHandle(fence_event_);
+    fence_event_ = nullptr;
+  }
+  fence_value_ = 0;
+  ctx4_.Reset();
+  device5_.Reset();
+
+  bool has_fence = false;
+  if (SUCCEEDED(device_.As(&device5_)) && SUCCEEDED(ctx_.As(&ctx4_)) &&
+      device5_ && ctx4_) {
+    if (SUCCEEDED(device5_->CreateFence(0, D3D11_FENCE_FLAG_NONE,
+                                        IID_PPV_ARGS(&fence_))) &&
+        fence_) {
+      fence_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (fence_event_) {
+        has_fence = true;
+      } else {
+        fence_.Reset();
+      }
+    }
+  }
+  if (!has_fence) {
+    fence_.Reset();
+    ctx4_.Reset();
+    device5_.Reset();
+  }
+
+  D3D11_QUERY_DESC qd{};
+  qd.Query = D3D11_QUERY_EVENT;
+  qd.MiscFlags = 0;
+  device_->CreateQuery(&qd, &event_query_);
+
+  return has_fence || (event_query_ != nullptr);
+}
+
+bool GpuCompositorD3D11::signal_and_wait_gpu() {
+  ID3D11RenderTargetView* null_rtv[1] = {nullptr};
+  ctx_->OMSetRenderTargets(1, null_rtv, nullptr);
+
+  constexpr auto kGpuWaitTimeout = std::chrono::milliseconds(500);
+
+  if (ctx4_ && fence_ && fence_event_) {
+    const uint64_t target_val = ++fence_value_;
+    if (SUCCEEDED(ctx4_->Signal(fence_.Get(), target_val))) {
+      ctx_->Flush();
+      if (fence_->GetCompletedValue() >= target_val) {
+        return true;
+      }
+      const auto deadline = std::chrono::steady_clock::now() + kGpuWaitTimeout;
+      bool fence_failed = false;
+      while (fence_->GetCompletedValue() < target_val) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return false;
+        }
+        const DWORD remaining_ms = static_cast<DWORD>(std::max<int64_t>(
+            1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                   deadline - now)
+                   .count()));
+        ResetEvent(fence_event_);
+        if (FAILED(fence_->SetEventOnCompletion(target_val, fence_event_))) {
+          fence_failed = true;
+          break;
+        }
+        if (fence_->GetCompletedValue() >= target_val) {
+          return true;
+        }
+        const DWORD wait_res = WaitForSingleObject(fence_event_, remaining_ms);
+        if (fence_->GetCompletedValue() >= target_val) {
+          return true;
+        }
+        if (wait_res == WAIT_FAILED || wait_res == WAIT_TIMEOUT) {
+          return false;
+        }
+      }
+      if (!fence_failed) {
+        return fence_->GetCompletedValue() >= target_val;
+      }
+    }
+  }
+
+  if (event_query_) {
+    ctx_->End(event_query_.Get());
+    ctx_->Flush();
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + kGpuWaitTimeout;
+    BOOL done = FALSE;
+    while (true) {
+      const HRESULT hr = ctx_->GetData(event_query_.Get(), &done, sizeof(done),
+                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (hr == S_OK && done == TRUE) {
+        return true;
+      }
+      if (FAILED(hr)) {
+        return false;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return false;
+      }
+      if (now - start < std::chrono::milliseconds(2)) {
+        SwitchToThread();
+      } else {
+        Sleep(1);
+      }
+    }
+  }
+
+  return false;
 }
 
 bool GpuCompositorD3D11::init(IDXGIAdapter* adapter,
                               int32_t width,
                               int32_t height) {
-  std::lock_guard<std::mutex> lock(mu_);
+  shutdown();
+  std::lock_guard<std::mutex> render_lock(render_mu_);
   UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
   D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
   D3D_FEATURE_LEVEL out_level{};
@@ -170,9 +309,28 @@ bool GpuCompositorD3D11::init(IDXGIAdapter* adapter,
   if (FAILED(hr) || !device_ || !ctx_) return false;
 
   if (!compile_shaders()) return false;
-  if (!create_targets(std::max(16, width), std::max(16, height))) return false;
+  if (!create_sync_objects()) return false;
 
-  ready_ = true;
+  const int32_t target_w = std::max(16, width);
+  const int32_t target_h = std::max(16, height);
+  RenderTargetSlot initial_targets[kTargetCount];
+  if (!allocate_targets(target_w, target_h, initial_targets)) return false;
+
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    for (int i = 0; i < kTargetCount; ++i) {
+      targets_[i] = std::move(initial_targets[i]);
+    }
+    width_ = target_w;
+    height_ = target_h;
+    front_index_ = 0;
+    last_acquired_index_ = -1;
+    has_valid_frame_ = false;
+    use_seq_ = 0;
+    using_fence_sync_ = (ctx4_ != nullptr && fence_ != nullptr &&
+                         fence_event_ != nullptr);
+    ready_ = true;
+  }
   return true;
 }
 
@@ -252,13 +410,12 @@ bool GpuCompositorD3D11::compile_shaders() {
   return true;
 }
 
-bool GpuCompositorD3D11::create_targets(int32_t width, int32_t height) {
-  for (auto& s : targets_) {
-    s.rtv.Reset();
-    s.texture.Reset();
-    s.shared_handle = nullptr;
-    s.active_readers.reset();
-    s.last_render_seq = 0;
+bool GpuCompositorD3D11::allocate_targets(
+    int32_t width,
+    int32_t height,
+    RenderTargetSlot out_targets[kTargetCount]) {
+  for (int i = 0; i < kTargetCount; ++i) {
+    out_targets[i] = RenderTargetSlot{};
   }
 
   D3D11_TEXTURE2D_DESC td{};
@@ -272,7 +429,8 @@ bool GpuCompositorD3D11::create_targets(int32_t width, int32_t height) {
   td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
   td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
-  for (auto& s : targets_) {
+  for (int i = 0; i < kTargetCount; ++i) {
+    auto& s = out_targets[i];
     if (FAILED(device_->CreateTexture2D(&td, nullptr, &s.texture))) {
       return false;
     }
@@ -286,22 +444,33 @@ bool GpuCompositorD3D11::create_targets(int32_t width, int32_t height) {
       return false;
     }
     s.active_readers = std::make_shared<std::atomic<int32_t>>(0);
-    s.last_render_seq = 0;
+    s.last_used_seq = 0;
   }
-  width_ = width;
-  height_ = height;
-  front_index_ = 0;
-  has_valid_frame_ = false;
   return true;
 }
 
 bool GpuCompositorD3D11::resize(int32_t width, int32_t height) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> render_lock(render_mu_);
   width = std::max(16, width);
   height = std::max(16, height);
-  if (width == width_ && height == height_ && ready_) return true;
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    if (width == width_ && height == height_ && ready_) return true;
+  }
   if (!device_) return false;
-  return create_targets(width, height);
+  RenderTargetSlot new_targets[kTargetCount];
+  if (!allocate_targets(width, height, new_targets)) return false;
+
+  std::lock_guard<std::mutex> state_lock(state_mu_);
+  for (int i = 0; i < kTargetCount; ++i) {
+    targets_[i] = std::move(new_targets[i]);
+  }
+  width_ = width;
+  height_ = height;
+  front_index_ = 0;
+  last_acquired_index_ = -1;
+  has_valid_frame_ = false;
+  return true;
 }
 
 bool GpuCompositorD3D11::ensure_upload_texture(int32_t w, int32_t h) {
@@ -333,30 +502,16 @@ bool GpuCompositorD3D11::ensure_upload_texture(int32_t w, int32_t h) {
 }
 
 int GpuCompositorD3D11::select_back_target_locked() const {
-  int best_free = -1;
-  uint64_t best_free_seq = UINT64_MAX;
-  int best_any = -1;
-  uint64_t best_any_seq = UINT64_MAX;
-
+  SurfaceSlotState slot_states[kTargetCount];
   for (int i = 0; i < kTargetCount; ++i) {
-    if (has_valid_frame_ && i == front_index_) continue;
-    const int32_t readers =
+    slot_states[i].active_readers =
         targets_[i].active_readers
             ? targets_[i].active_readers->load(std::memory_order_acquire)
             : 0;
-    const uint64_t seq = targets_[i].last_render_seq;
-    if (readers <= 0 && seq < best_free_seq) {
-      best_free_seq = seq;
-      best_free = i;
-    }
-    if (seq < best_any_seq) {
-      best_any_seq = seq;
-      best_any = i;
-    }
+    slot_states[i].last_used_seq = targets_[i].last_used_seq;
   }
-  if (best_free >= 0) return best_free;
-  if (best_any >= 0) return best_any;
-  return (front_index_ + 1) % kTargetCount;
+  return select_back_surface_slot(slot_states, kTargetCount, has_valid_frame_,
+                                  front_index_, last_acquired_index_);
 }
 
 bool GpuCompositorD3D11::composite_layers(
@@ -369,33 +524,54 @@ bool GpuCompositorD3D11::composite_layers(
   if (out_resized) *out_resized = false;
   if (is_stale && is_stale()) return false;
 
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!ready_ || !device_ || !ctx_) return false;
+  std::lock_guard<std::mutex> render_lock(render_mu_);
+  if (!device_ || !ctx_) return false;
   if (is_stale && is_stale()) return false;
 
   target_width = std::max(16, target_width);
   target_height = std::max(16, target_height);
-  if (target_width != width_ || target_height != height_) {
-    if (!create_targets(target_width, target_height)) return false;
-    if (out_resized) *out_resized = true;
+
+  bool resizing = false;
+  int back_idx = 0;
+  RenderTargetSlot resized_targets[kTargetCount];
+  ComPtr<ID3D11RenderTargetView> rt_view;
+
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    if (!ready_) return false;
+    if (target_width != width_ || target_height != height_) {
+      resizing = true;
+    } else {
+      back_idx = select_back_target_locked();
+      if (back_idx < 0 || back_idx >= kTargetCount ||
+          !targets_[back_idx].rtv || !targets_[back_idx].texture) {
+        return false;
+      }
+      rt_view = targets_[back_idx].rtv;
+    }
   }
 
-  const int back_idx = select_back_target_locked();
-  auto& rt = targets_[back_idx];
-  if (!rt.rtv || !rt.texture) return false;
+  if (resizing) {
+    if (!allocate_targets(target_width, target_height, resized_targets)) {
+      return false;
+    }
+    back_idx = 0;
+    rt_view = resized_targets[0].rtv;
+  }
+  if (!rt_view) return false;
 
   const float clear_color[4] = {
       ((background_argb >> 16) & 0xFF) / 255.0f,
       ((background_argb >> 8) & 0xFF) / 255.0f,
       (background_argb & 0xFF) / 255.0f, 1.0f};
-  ctx_->ClearRenderTargetView(rt.rtv.Get(), clear_color);
+  ctx_->ClearRenderTargetView(rt_view.Get(), clear_color);
 
   D3D11_VIEWPORT vp{};
-  vp.Width = static_cast<float>(width_);
-  vp.Height = static_cast<float>(height_);
+  vp.Width = static_cast<float>(target_width);
+  vp.Height = static_cast<float>(target_height);
   vp.MaxDepth = 1.0f;
   ctx_->RSSetViewports(1, &vp);
-  ID3D11RenderTargetView* rtvs[1] = {rt.rtv.Get()};
+  ID3D11RenderTargetView* rtvs[1] = {rt_view.Get()};
   ctx_->OMSetRenderTargets(1, rtvs, nullptr);
 
   float blend_factor[4] = {0, 0, 0, 0};
@@ -438,24 +614,26 @@ bool GpuCompositorD3D11::composite_layers(
       uploaded = frame;
     }
 
-    const auto geometry = resolve_layer_geometry(layer, width_, height_);
-    const double sx = geometry.width / width_;
-    const double sy = geometry.height / height_;
+    const auto geometry = resolve_layer_geometry(layer, target_width, target_height);
+    const double sx = geometry.width / target_width;
+    const double sy = geometry.height / target_height;
     const double rad = -layer.transform.rotation_deg * kPi / 180.0;
     const double c = std::cos(rad);
     const double s = std::sin(rad);
     const double aspect =
-        static_cast<double>(width_) / static_cast<double>(height_);
+        static_cast<double>(target_width) / static_cast<double>(target_height);
 
     // Transform quad [-1..1] -> aspect-corrected rotate -> scale -> NDC
     // Pixel coordinates: px = x_ndc * aspect, py = y_ndc
     LayerConstants cb_data{};
     cb_data.mat_row0[0] = static_cast<float>(sx * c);
     cb_data.mat_row0[1] = static_cast<float>((-sy * s) / aspect);
-    cb_data.mat_row0[2] = static_cast<float>(2.0 * geometry.center_x / width_ - 1.0);
+    cb_data.mat_row0[2] =
+        static_cast<float>(2.0 * geometry.center_x / target_width - 1.0);
     cb_data.mat_row1[0] = static_cast<float>(sx * s * aspect);
     cb_data.mat_row1[1] = static_cast<float>(sy * c);
-    cb_data.mat_row1[2] = static_cast<float>(1.0 - 2.0 * geometry.center_y / height_);
+    cb_data.mat_row1[2] =
+        static_cast<float>(1.0 - 2.0 * geometry.center_y / target_height);
 
     cb_data.crop_rect[0] = static_cast<float>(geometry.crop_x / src.width);
     cb_data.crop_rect[1] = static_cast<float>(geometry.crop_y / src.height);
@@ -491,15 +669,32 @@ bool GpuCompositorD3D11::composite_layers(
 
   ID3D11ShaderResourceView* null_srv[1] = {nullptr};
   ctx_->PSSetShaderResources(0, 1, null_srv);
-  ctx_->Flush();
+
+  // Wait for GPU completion before exposing this shared surface to ANGLE/Flutter.
+  if (!signal_and_wait_gpu()) {
+    return false;
+  }
 
   if (is_stale && is_stale()) {
     return false;
   }
 
-  rt.last_render_seq = ++render_seq_;
-  front_index_ = back_idx;
-  has_valid_frame_ = true;
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    if (!ready_) return false;
+    if (resizing) {
+      for (int i = 0; i < kTargetCount; ++i) {
+        targets_[i] = std::move(resized_targets[i]);
+      }
+      width_ = target_width;
+      height_ = target_height;
+      last_acquired_index_ = -1;
+      if (out_resized) *out_resized = true;
+    }
+    targets_[back_idx].last_used_seq = ++use_seq_;
+    front_index_ = back_idx;
+    has_valid_frame_ = true;
+  }
   return true;
 }
 
@@ -512,7 +707,7 @@ bool GpuCompositorD3D11::render_frame(const TimelineSnapshot& snapshot,
   int32_t cur_w = 0;
   int32_t cur_h = 0;
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(state_mu_);
     if (!ready_) return false;
     cur_w = width_;
     cur_h = height_;
@@ -529,7 +724,7 @@ bool GpuCompositorD3D11::acquire_front_surface(HANDLE* out_handle,
                                                void** out_release_ctx,
                                                int32_t* out_w,
                                                int32_t* out_h) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(state_mu_);
   if (!ready_ || !has_valid_frame_ || front_index_ < 0 ||
       front_index_ >= kTargetCount) {
     return false;
@@ -540,6 +735,8 @@ bool GpuCompositorD3D11::acquire_front_surface(HANDLE* out_handle,
   if (slot.active_readers) {
     slot.active_readers->fetch_add(1, std::memory_order_acq_rel);
   }
+  slot.last_used_seq = ++use_seq_;
+  last_acquired_index_ = front_index_;
   auto* rel_ctx =
       new GpuSurfaceReleaseCtx{slot.texture.Get(), slot.active_readers};
   *out_handle = slot.shared_handle;
