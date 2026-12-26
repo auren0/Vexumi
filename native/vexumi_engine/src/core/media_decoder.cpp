@@ -1,6 +1,7 @@
 #include "media_decoder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -318,8 +319,25 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     FrameCache* cache,
     int32_t max_width,
     int32_t max_height) {
+  VideoDecodeOptions opts{};
+  opts.max_width = max_width;
+  opts.max_height = max_height;
+  return decode_frame_with_options(target_us, cache, opts);
+}
+
+std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
+    int64_t target_us,
+    FrameCache* cache,
+    const VideoDecodeOptions& options) {
+  if (options.out_aborted) *options.out_aborted = false;
+  if (options.out_is_exact) *options.out_is_exact = true;
+
   std::lock_guard<std::mutex> lock(mu_);
   if (!opened_) return nullptr;
+
+  const int32_t max_width = options.max_width;
+  const int32_t max_height = options.max_height;
+  const bool fast_scrub = options.fast_scrub;
 
   if (is_image_) {
     if (static_image_frame_) return static_image_frame_;
@@ -397,6 +415,27 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
       fallback_frame_ = cached;
       return cached;
     }
+    if (fast_scrub) {
+      const int64_t fast_cache_tol_us =
+          std::max<int64_t>(80000, frame_duration_us_ * 4);
+      if (auto near_cached = cache->find_nearest(
+              path_, target_us, fast_cache_tol_us, expected_w, expected_h)) {
+        const bool is_same_as_shown =
+            matches_size(last_returned_frame_) &&
+            std::abs(near_cached->pts_us - last_returned_frame_->pts_us) <=
+                half_frame_us;
+        if (!is_same_as_shown) {
+          if (options.out_is_exact) {
+            *options.out_is_exact =
+                std::abs(near_cached->pts_us - target_us) <= half_frame_us;
+          }
+          last_req_target_us_ = target_us;
+          last_returned_frame_ = near_cached;
+          fallback_frame_ = near_cached;
+          return near_cached;
+        }
+      }
+    }
   }
 
   if (decoder_draining_ && matches_size(last_frame_) &&
@@ -425,6 +464,9 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     return last_frame_;
   }
 
+  bool aborted = false;
+  bool pass_is_exact = true;
+
   auto run_decode_pass = [&](int64_t seek_target_us,
                              bool do_seek) -> std::shared_ptr<const BgraFrame> {
     if (do_seek) {
@@ -442,10 +484,19 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     int64_t best_raw_pts_us = -1;
     std::shared_ptr<const BgraFrame> converted_frame;
     bool reached_eof = false;
+    int decoded_in_pass = 0;
+    const auto pass_t0 = std::chrono::steady_clock::now();
 
     while (true) {
+      if (options.should_abort && options.should_abort()) {
+        aborted = true;
+        av_frame_unref(best_raw_frame_);
+        return nullptr;
+      }
+
       int recv = avcodec_receive_frame(codec_ctx_, dec_frame_);
       if (recv == 0) {
+        ++decoded_in_pass;
         int64_t raw_pts = dec_frame_->best_effort_timestamp;
         if (raw_pts == AV_NOPTS_VALUE) raw_pts = dec_frame_->pts;
         int64_t frame_us = (raw_pts != AV_NOPTS_VALUE)
@@ -466,14 +517,53 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
               cache->put(path_, frame_us / 1000, bgra);
             }
           }
+          pass_is_exact = true;
           break;
-        } else {
-          // Do not transfer/sws_scale intermediate skipped frames; retain the
-          // latest raw frame only in case EOF arrives before target_us.
-          av_frame_unref(best_raw_frame_);
-          av_frame_move_ref(best_raw_frame_, dec_frame_);
-          best_raw_pts_us = frame_us;
         }
+
+        // Fast-scrub progressive return: during rapid dragging across a long
+        // GOP, surface either a fresh keyframe or the furthest decoded frame
+        // after a 25ms decode slice so preview updates smoothly instead of
+        // freezing, while keeping decoder state warm for the next pass.
+        if (fast_scrub) {
+          const int64_t elapsed_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - pass_t0)
+                  .count();
+          const bool far_after_keyframe =
+              do_seek && decoded_in_pass == 1 &&
+              (target_us - frame_us) > 250000 &&
+              (!matches_size(last_returned_frame_) ||
+               std::abs(last_returned_frame_->pts_us - frame_us) >
+                   half_frame_us);
+          const bool time_slice_done =
+              elapsed_us >= 25000 &&
+              (!matches_size(last_returned_frame_) ||
+               std::abs(last_returned_frame_->pts_us - frame_us) >
+                   half_frame_us);
+          if (far_after_keyframe || time_slice_done) {
+            av_frame_unref(best_raw_frame_);
+            auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us, max_width,
+                                                max_height);
+            av_frame_unref(dec_frame_);
+            if (bgra) {
+              converted_frame = bgra;
+              last_frame_ = bgra;
+              fallback_frame_ = bgra;
+              if (cache) {
+                cache->put(path_, frame_us / 1000, bgra);
+              }
+            }
+            pass_is_exact = false;
+            break;
+          }
+        }
+
+        // Do not transfer/sws_scale intermediate skipped frames; retain the
+        // latest raw frame only in case EOF arrives before target_us.
+        av_frame_unref(best_raw_frame_);
+        av_frame_move_ref(best_raw_frame_, dec_frame_);
+        best_raw_pts_us = frame_us;
         continue;
       }
       if (recv == AVERROR_EOF) {
@@ -515,7 +605,7 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
       av_packet_unref(pkt_);
     }
 
-    if (!converted_frame && best_raw_frame_->width > 0 &&
+    if (!converted_frame && !aborted && best_raw_frame_->width > 0 &&
         best_raw_frame_->height > 0) {
       auto bgra = convert_avframe_to_bgra(best_raw_frame_, best_raw_pts_us,
                                           max_width, max_height);
@@ -533,15 +623,32 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
   };
 
   auto decoded = run_decode_pass(target_us, need_seek);
+  if (aborted) {
+    if (options.out_aborted) *options.out_aborted = true;
+    return nullptr;
+  }
   if (!decoded && target_us > 0) {
     decoded = run_decode_pass(std::max<int64_t>(0, target_us - 1000000), true);
+    if (aborted) {
+      if (options.out_aborted) *options.out_aborted = true;
+      return nullptr;
+    }
     if (!decoded && target_us > 1000000) {
       decoded = run_decode_pass(0, true);
+      if (aborted) {
+        if (options.out_aborted) *options.out_aborted = true;
+        return nullptr;
+      }
     }
   }
 
+  if (options.out_is_exact) {
+    *options.out_is_exact = pass_is_exact;
+  }
+
   if (decoded) {
-    if (is_forward_step && matches_size(last_returned_frame_) &&
+    if (is_forward_step && pass_is_exact &&
+        matches_size(last_returned_frame_) &&
         decoded->pts_us < last_returned_frame_->pts_us &&
         std::abs(last_returned_frame_->pts_us - target_us) <=
             frame_duration_us_ + 4000) {

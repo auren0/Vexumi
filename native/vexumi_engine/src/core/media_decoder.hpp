@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -18,6 +19,15 @@ struct SwrContext;
 struct SwsContext;
 
 namespace vexumi {
+
+struct VideoDecodeOptions {
+  int32_t max_width = 0;
+  int32_t max_height = 0;
+  bool fast_scrub = false;
+  std::function<bool()> should_abort = nullptr;
+  bool* out_aborted = nullptr;
+  bool* out_is_exact = nullptr;
+};
 
 class VideoSourceDecoder {
  public:
@@ -37,6 +47,11 @@ class VideoSourceDecoder {
                                                    FrameCache* cache,
                                                    int32_t max_width = 0,
                                                    int32_t max_height = 0);
+
+  std::shared_ptr<const BgraFrame> decode_frame_with_options(
+      int64_t target_us,
+      FrameCache* cache,
+      const VideoDecodeOptions& options);
 
  private:
   bool open_internal(bool try_hw);

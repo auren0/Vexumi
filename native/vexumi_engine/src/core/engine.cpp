@@ -20,6 +20,7 @@
 #include "playback_grid.hpp"
 #include "prefetch_queue.hpp"
 #include "rational_time.hpp"
+#include "seek_coalescer.hpp"
 #include "text_renderer.hpp"
 #include "timeline_model.hpp"
 
@@ -116,6 +117,8 @@ struct VexEngine {
   std::atomic<double> audio_clock_drift_ms{0.0};
 
   // Scrubbing diagnostics / coalescing
+  std::mutex seek_mu;
+  vexumi::SeekCoalescer seek_coalescer;
   std::atomic<int64_t> seek_generation{0};
   std::atomic<int64_t> seek_requests{0};
   std::atomic<int64_t> seek_completed{0};
@@ -460,6 +463,7 @@ struct VexEngine {
         vexumi::BoundedPrefetchQueue<PrefetchedFrame>::Entry entry{};
         if (!prefetch_queue.pop_for_frame(epoch, decision.frame_index, entry,
                                           abort_pop)) {
+          std::this_thread::yield();
           continue;
         }
 
@@ -566,38 +570,63 @@ struct VexEngine {
         continue;
       }
 
+      bool has_seek_work = false;
+      vexumi::SeekRenderJob seek_job{};
+      {
+        std::lock_guard<std::mutex> lock(seek_mu);
+        seek_job = seek_coalescer.begin_render(steady_now_us());
+        has_seek_work = seek_job.has_work;
+      }
+
       const bool was_dirty = dirty_frame.exchange(false);
-      if (was_dirty) {
-        const int64_t target_us = position_us.load();
+      if (was_dirty || has_seek_work) {
+        const int64_t target_us =
+            has_seek_work ? seek_job.target_us : position_us.load();
+        const bool use_fast_scrub = has_seek_work && seek_job.fast_scrub;
+        const uint64_t job_seek_gen = seek_job.generation;
         const int32_t pw = std::max(64, req_preview_w.load());
         const int32_t ph = std::max(64, req_preview_h.load());
         const int64_t render_size_gen = size_generation.load();
-        const int64_t render_seek_gen = seek_generation.load();
         auto snap = get_snapshot();
         const uint64_t render_tl_ver = snap ? snap->version : 0;
 
-        auto is_stale = [&]() -> bool {
+        // Last-wins scrubbing: a newer seek_generation never discards an
+        // already-decoded frame. Only timeline/size/play/stop changes are hard
+        // staleness; long decodes for distant superseded seeks abort early.
+        auto is_hard_stale = [&]() -> bool {
           return stop_requested.load() || is_playing.load() ||
-                 seek_generation.load() != render_seek_gen ||
                  timeline_version.load() != render_tl_ver ||
                  size_generation.load() != render_size_gen;
         };
 
+        const int64_t job_start_wall_us = steady_now_us();
+        auto should_abort_decode = [&]() -> bool {
+          if (is_hard_stale()) return true;
+          if (!has_seek_work) return false;
+          std::lock_guard<std::mutex> lock(seek_mu);
+          return seek_coalescer.should_abort_decode(
+              job_seek_gen, target_us, job_start_wall_us, steady_now_us());
+        };
+
         const auto t0 = std::chrono::steady_clock::now();
         bool rendered = false;
+        bool decode_aborted = false;
+        bool frame_is_exact = true;
 
         auto layers =
             snap ? vexumi::gather_layers_at(
                        *snap, target_us, pw, ph, decoder_pool, &frame_cache,
-                       text_renderer, is_stale, /*scale_to_canvas=*/true)
+                       text_renderer, should_abort_decode,
+                       /*scale_to_canvas=*/true, use_fast_scrub,
+                       &decode_aborted, &frame_is_exact)
                  : std::vector<vexumi::ResolvedLayer>{};
 
-        if (!is_stale() && snap) {
+        if (!decode_aborted && !is_hard_stale() && snap) {
 #if defined(_WIN32)
           if (gpu_active.load()) {
             bool resized = false;
             rendered = gpu_compositor.composite_layers(
-                layers, pw, ph, is_stale, &resized, snap->background_argb);
+                layers, pw, ph, is_hard_stale, &resized, snap->background_argb);
             if (resized) {
               texture_recreations.fetch_add(1);
             }
@@ -606,9 +635,9 @@ struct VexEngine {
           if (!rendered && !gpu_active.load()) {
             if (cpu_compositor.composite_layers(layers, pw, ph, pixel_back,
                                                 snap->background_argb) &&
-                !is_stale()) {
+                !is_hard_stale()) {
               std::lock_guard<std::mutex> lock(pixel_mu);
-              if (!is_stale()) {
+              if (!is_hard_stale()) {
                 pixel_front.swap(pixel_back);
                 pixel_w = pw;
                 pixel_h = ph;
@@ -624,9 +653,8 @@ struct VexEngine {
                 .count();
         last_composite_us.store(render_elapsed_us);
 
-        if (is_stale()) {
+        if (decode_aborted || is_hard_stale()) {
           stale_frames_dropped.fetch_add(1);
-          dropped_frames.fetch_add(1);
           if (!is_playing.load()) {
             dirty_frame.store(true);
           }
@@ -635,13 +663,22 @@ struct VexEngine {
           hw_decode_active.store(decoder_pool.any_hw_active());
           frames_rendered.fetch_add(1);
           last_decode_us.store(render_elapsed_us);
-          if (is_seeking.load()) {
+          if (has_host && texture_id >= 0 && host.mark_frame_available) {
+            host.mark_frame_available(host.host_context, texture_id);
+          }
+
+          bool more_seek_work = false;
+          if (has_seek_work) {
+            std::lock_guard<std::mutex> lock(seek_mu);
+            more_seek_work = seek_coalescer.finish_render(
+                job_seek_gen, target_us, frame_is_exact, true, steady_now_us());
+          }
+          if (more_seek_work) {
+            dirty_frame.store(true);
+          } else if (is_seeking.load()) {
             last_seek_latency_us.store(render_elapsed_us);
             seek_completed.fetch_add(1);
             is_seeking.store(false);
-          }
-          if (has_host && texture_id >= 0 && host.mark_frame_available) {
-            host.mark_frame_available(host.host_context, texture_id);
           }
         }
         continue;
@@ -649,7 +686,11 @@ struct VexEngine {
 
       std::unique_lock<std::mutex> lock(cv_mu);
       cv.wait_for(lock, std::chrono::milliseconds(100), [this]() {
-        return stop_requested.load() || is_playing.load() || dirty_frame.load();
+        if (stop_requested.load() || is_playing.load() || dirty_frame.load()) {
+          return true;
+        }
+        std::lock_guard<std::mutex> sl(seek_mu);
+        return seek_coalescer.has_pending_work();
       });
     }
 
@@ -893,8 +934,14 @@ extern "C" VEXUMI_API void vex_engine_play(VexEngine* engine) {
     engine->audio_clock_engaged = false;
   }
   engine->audio_clock_drift_ms.store(0.0, std::memory_order_relaxed);
-  engine->restart_prefetch_session(start_frame);
+  {
+    std::lock_guard<std::mutex> lock(engine->seek_mu);
+    engine->seek_coalescer.reset(cur);
+  }
+  // Set is_playing before starting the prefetch session so prefetch_thread
+  // never observes !is_playing and prematurely discards jobs to EOF.
   engine->is_playing.store(true);
+  engine->restart_prefetch_session(start_frame);
 
 #if defined(_WIN32)
   engine->audio_mixer.reset_gain();
@@ -975,6 +1022,10 @@ extern "C" VEXUMI_API void vex_engine_seek_us(VexEngine* engine,
   const int32_t fn = std::max(1, engine->fps_num.load());
   const int32_t fd = std::max(1, engine->fps_den.load());
   const int64_t now_us = steady_now_us();
+  {
+    std::lock_guard<std::mutex> lock(engine->seek_mu);
+    engine->seek_coalescer.request_seek(clamped, now_us);
+  }
   int64_t start_frame = vexumi::us_to_frame_index(clamped, fn, fd);
   {
     std::lock_guard<std::mutex> lock(engine->clock_mu);

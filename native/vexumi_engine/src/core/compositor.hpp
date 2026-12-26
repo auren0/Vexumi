@@ -40,7 +40,10 @@ std::vector<ResolvedLayer> gather_layers_at(
     FrameCache* frame_cache,
     TextRenderer& text_renderer,
     const std::function<bool()>& is_stale = nullptr,
-    bool scale_to_canvas = false);
+    bool scale_to_canvas = false,
+    bool fast_scrub = false,
+    bool* out_aborted = nullptr,
+    bool* out_is_exact = nullptr);
 
 class CompositorCpu {
  public:

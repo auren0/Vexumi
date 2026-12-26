@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../native/engine_controller.dart';
 import 'app_services_provider.dart';
@@ -108,14 +109,43 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   final ValueNotifier<int> playheadUs = ValueNotifier<int>(0);
   Timer? _pollTimer;
   int _pollTickCount = 0;
+  int? _seekFrameCallbackId;
+  int? _pendingSeekUs;
+  int? _lastDispatchedSeekUs;
+
+  @visibleForTesting
+  int debugEngineSeekCount = 0;
 
   @override
   PlaybackUiState build() {
     ref.onDispose(() {
+      _cancelSeekFrameCallback();
       _pollTimer?.cancel();
       playheadUs.dispose();
     });
     return PlaybackUiState();
+  }
+
+  SchedulerBinding? _tryScheduler() {
+    try {
+      return SchedulerBinding.instance;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _cancelSeekFrameCallback() {
+    final id = _seekFrameCallbackId;
+    _seekFrameCallbackId = null;
+    if (id != null) {
+      _tryScheduler()?.cancelFrameCallbackWithId(id);
+    }
+  }
+
+  void _dispatchEngineSeek(int targetUs) {
+    _lastDispatchedSeekUs = targetUs;
+    debugEngineSeekCount++;
+    ref.read(engineControllerProvider).seekUs(targetUs);
   }
 
   void selectClip(String? clipId) {
@@ -255,6 +285,7 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   }
 
   void play() {
+    flushPendingSeek();
     final engine = ref.read(engineControllerProvider);
     engine.play();
     state = state.copyWith(isPlaying: true);
@@ -262,6 +293,7 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   }
 
   void pause() {
+    flushPendingSeek();
     final engine = ref.read(engineControllerProvider);
     engine.pause();
     _pollTimer?.cancel();
@@ -273,17 +305,56 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     state = state.copyWith(isPlaying: false, profiler: snap);
   }
 
-  void seekUs(int targetUs) {
+  void seekUs(int targetUs, {bool immediate = false}) {
     final clamped = targetUs < 0 ? 0 : targetUs;
     // Keep scrubbing out of the Riverpod rebuild path: only the isolated
     // playhead notifier changes, so the timeline/preview widgets are not
-    // rebuilt for every mouse move. The engine coalesces seeks internally.
+    // rebuilt for every mouse move. Coalesce rapid pointer bursts to at most
+    // one engine seek per UI frame (leading edge immediate, trailing on frame).
     playheadUs.value = clamped;
-    final engine = ref.read(engineControllerProvider);
-    engine.seekUs(clamped);
+    if (immediate) {
+      _pendingSeekUs = null;
+      _cancelSeekFrameCallback();
+      _dispatchEngineSeek(clamped);
+      return;
+    }
+    final scheduler = _tryScheduler();
+    if (scheduler == null) {
+      _pendingSeekUs = null;
+      _dispatchEngineSeek(clamped);
+      return;
+    }
+    if (_seekFrameCallbackId == null) {
+      _pendingSeekUs = null;
+      _dispatchEngineSeek(clamped);
+      _seekFrameCallbackId = scheduler.scheduleFrameCallback((_) {
+        _seekFrameCallbackId = null;
+        final pending = _pendingSeekUs;
+        _pendingSeekUs = null;
+        if (pending != null && pending != _lastDispatchedSeekUs) {
+          _dispatchEngineSeek(pending);
+        }
+      });
+      scheduler.ensureVisualUpdate();
+    } else {
+      _pendingSeekUs = clamped;
+    }
+  }
+
+  /// Immediately dispatches any coalesced scrub target (e.g. on pointer release)
+  /// so the final exact frame starts decoding with zero UI-frame delay.
+  void flushPendingSeek() {
+    final pending = _pendingSeekUs;
+    _pendingSeekUs = null;
+    _cancelSeekFrameCallback();
+    if (pending != null && pending != _lastDispatchedSeekUs) {
+      _dispatchEngineSeek(pending);
+    }
   }
 
   void stepFrame(int deltaFrames, int frameDurationUs) {
+    _pendingSeekUs = null;
+    _cancelSeekFrameCallback();
     if (state.isPlaying) {
       pause();
     }

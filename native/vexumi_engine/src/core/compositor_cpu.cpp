@@ -165,7 +165,12 @@ std::vector<ResolvedLayer> gather_layers_at(
     FrameCache* frame_cache,
     TextRenderer& text_renderer,
     const std::function<bool()>& is_stale,
-    bool scale_to_canvas) {
+    bool scale_to_canvas,
+    bool fast_scrub,
+    bool* out_aborted,
+    bool* out_is_exact) {
+  if (out_aborted) *out_aborted = false;
+  if (out_is_exact) *out_is_exact = true;
   // Share oriented frames only within this render and at identical source times.
   // Each independently timed clip keeps its own decoder-pool session.
   using FrameKey =
@@ -174,12 +179,14 @@ std::vector<ResolvedLayer> gather_layers_at(
   std::vector<ResolvedLayer> layers;
   for (const auto& t : snapshot.tracks) {
     if (is_stale && is_stale()) {
+      if (out_aborted) *out_aborted = true;
       layers.clear();
       return layers;
     }
     if (t.kind == TrackKind::Audio || t.hidden) continue;
     for (const auto& clip : snapshot.clips) {
       if (is_stale && is_stale()) {
+        if (out_aborted) *out_aborted = true;
         layers.clear();
         return layers;
       }
@@ -233,7 +240,24 @@ std::vector<ResolvedLayer> gather_layers_at(
         if (shared != decoded.end()) {
           frame = shared->second;
         } else if (auto dec = decoder_pool.get_video(clip.source_path, is_img, clip.id)) {
-          frame = dec->decode_frame_at(src_us, frame_cache, max_w, max_h);
+          VideoDecodeOptions dec_opts{};
+          dec_opts.max_width = max_w;
+          dec_opts.max_height = max_h;
+          dec_opts.fast_scrub = fast_scrub;
+          dec_opts.should_abort = is_stale;
+          bool clip_aborted = false;
+          bool clip_exact = true;
+          dec_opts.out_aborted = &clip_aborted;
+          dec_opts.out_is_exact = &clip_exact;
+          frame = dec->decode_frame_with_options(src_us, frame_cache, dec_opts);
+          if (clip_aborted) {
+            if (out_aborted) *out_aborted = true;
+            layers.clear();
+            return layers;
+          }
+          if (!clip_exact && out_is_exact) {
+            *out_is_exact = false;
+          }
           if (frame && !frame->pixels.empty()) decoded.emplace(key, frame);
         }
       }

@@ -4,6 +4,7 @@
 #include "core/media_decoder.hpp"
 #include "core/playback_grid.hpp"
 #include "core/prefetch_queue.hpp"
+#include "core/seek_coalescer.hpp"
 #include "core/surface_ring_policy.hpp"
 #include "core/timeline_model.hpp"
 #include "keyframe_curve_tests.hpp"
@@ -1636,6 +1637,165 @@ int main() {
             "full-res decode after preview decode returns 640x360 without stale cache hit");
     }
     std::cout << "Stage 9.6.7.2 frame grid & prefetch unit tests: PASS\n";
+  }
+
+  // Stage 9.6.7.3 unit tests: last-wins seek coalescing, abort policy, and
+  // live rapid-scrub settling without discarding finished frames.
+  {
+    // 1. SeekCoalescer state transitions (single seek, burst coalescing, exact settle)
+    vexumi::SeekCoalescer sc;
+    sc.reset(0);
+    CHECK(!sc.has_pending_work(), "fresh seek coalescer has no pending work");
+
+    // Single seek -> exact decode on first pass
+    const uint64_t g1 = sc.request_seek(500000, 1000000);
+    auto j1 = sc.begin_render(1001000);
+    CHECK(j1.has_work && j1.generation == g1 && j1.target_us == 500000 &&
+              !j1.fast_scrub,
+          "single seek schedules exact render immediately");
+    CHECK(!sc.should_abort_decode(j1.generation, j1.target_us, 1001000, 1080000),
+          "uncontested seek never aborts");
+
+    // Burst of 10 rapid seeks arrives while j1 is finishing -> j1 still publishes,
+    // then coalescer jumps straight to the last target (seek #11).
+    uint64_t last_g = g1;
+    for (int i = 1; i <= 10; ++i) {
+      last_g = sc.request_seek(500000 + i * 100000, 1001000 + i * 3000);
+    }
+    const bool more_after_j1 =
+        sc.finish_render(j1.generation, j1.target_us, true, true, 1032000);
+    CHECK(more_after_j1 && sc.rendered_generation() == g1,
+          "finished frame is recorded/published and triggers latest seek");
+
+    // Next job coalesces all 10 requests straight to 1,500,000us in fast_scrub mode.
+    auto j2 = sc.begin_render(1033000);
+    CHECK(j2.has_work && j2.generation == last_g && j2.target_us == 1500000 &&
+              j2.fast_scrub,
+          "rapid burst coalesces to latest target in fast_scrub mode");
+
+    // Fast preview publishes (exact=false) -> still needs exact settle pass!
+    const bool more_after_fast =
+        sc.finish_render(j2.generation, j2.target_us, false, true, 1045000);
+    CHECK(more_after_fast && !sc.rendered_exact(),
+          "fast_scrub publish schedules exact settle pass");
+
+    // No new seeks arrived after release -> settle pass runs exact.
+    auto j3 = sc.begin_render(1046000);
+    CHECK(j3.has_work && j3.generation == last_g && j3.target_us == 1500000 &&
+              !j3.fast_scrub,
+          "settle pass runs exact decode for final released target");
+    const bool more_after_exact =
+        sc.finish_render(j3.generation, j3.target_us, true, true, 1090000);
+    CHECK(!more_after_exact && sc.rendered_exact() && !sc.has_pending_work(),
+          "exact settle completes coalesced seek cleanly");
+
+    // 2. Interruptible decode policy for distant superseded seeks
+    const uint64_t g_old = sc.request_seek(100000, 2000000);
+    const auto j_old = sc.begin_render(2000000);
+    // Distant seek arrives 5ms later: shouldn't abort before 20ms min elapsed
+    sc.request_seek(900000, 2005000);
+    CHECK(!sc.should_abort_decode(j_old.generation, j_old.target_us, 2000000,
+                                  2010000),
+          "does not abort before 20ms minimum decode slice");
+    // Refresh last_publish_wall_us so starvation guard isn't active
+    sc.finish_render(g_old - 1, 0, true, true, 2000000);
+    CHECK(sc.should_abort_decode(j_old.generation, j_old.target_us, 2000000,
+                                 2025000),
+          "aborts superseded distant decode after 20ms");
+
+    // 3. Live engine rapid scrub test: publishes intermediate frames, zero black,
+    //    settles cleanly on final target.
+    struct ScrubHost {
+      std::mutex mu;
+      VexEngineCopyPixelFrameFn cb = nullptr;
+      void* ud = nullptr;
+      std::atomic<int> published{0};
+      std::atomic<int> black_frames{0};
+    } scrub_host;
+
+    VexHostTextureCallbacks sc_cbs{};
+    sc_cbs.host_context = &scrub_host;
+    sc_cbs.register_pixel_texture = [](void* ctx, VexEngineCopyPixelFrameFn cb,
+                                       void* ud) -> int64_t {
+      auto* h = static_cast<ScrubHost*>(ctx);
+      std::lock_guard<std::mutex> lock(h->mu);
+      h->cb = cb;
+      h->ud = ud;
+      return 88;
+    };
+    sc_cbs.unregister_texture = [](void*, int64_t) {};
+    sc_cbs.mark_frame_available = [](void* ctx, int64_t tid) -> bool {
+      if (tid != 88) return false;
+      auto* h = static_cast<ScrubHost*>(ctx);
+      std::lock_guard<std::mutex> lock(h->mu);
+      if (h->cb && h->ud) {
+        const VexPixelFrame* pf = h->cb(640, 360, h->ud);
+        if (!pf || !pf->bgra_data ||
+            count_non_black_pixels(pf->bgra_data, pf->width * pf->height * 4) <
+                50000) {
+          h->black_frames.fetch_add(1);
+        }
+        if (pf && pf->release_cb) pf->release_cb(pf->release_ctx);
+      }
+      h->published.fetch_add(1);
+      return true;
+    };
+
+    vex_set_global_texture_host(&sc_cbs);
+    VexEngine* sc_eng = vex_engine_create(640, 360, 64);
+    nlohmann::json sc_tl = {
+        {"width", 640},
+        {"height", 360},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"tracks",
+         {{{"id", "v1"},
+           {"kind", "video"},
+           {"order", 0},
+           {"muted", false},
+           {"hidden", false},
+           {"volume", 1.0}}}},
+        {"clips",
+         {{{"id", "clip_scrub"},
+           {"trackId", "v1"},
+           {"kind", "video"},
+           {"sourcePath", src_mp4},
+           {"audioSourcePath", src_mp4},
+           {"timelineStartUs", 0},
+           {"durationUs", 1800000},
+           {"sourceInUs", 0},
+           {"speed", 1.0},
+           {"volume", 0.5}}}},
+    };
+    CHECK(vex_engine_sync_timeline_json(sc_eng, sc_tl.dump().c_str()),
+          "sync timeline for rapid scrub test");
+    for (int i = 0; i < 40 && scrub_host.published.load() < 1; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    const int before_pub = scrub_host.published.load();
+    for (int k = 0; k < 40; ++k) {
+      vex_engine_seek_us(sc_eng, static_cast<int64_t>(k) * 30000);
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    const int64_t final_target_us = 1200000;
+    vex_engine_seek_us(sc_eng, final_target_us);
+
+    VexPlaybackState sc_st{};
+    for (int i = 0; i < 60; ++i) {
+      vex_engine_get_playback_state(sc_eng, &sc_st);
+      if (!sc_st.is_seeking && sc_st.seek_completed >= 1) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(!sc_st.is_seeking && sc_st.position_us == final_target_us,
+          "rapid scrub settles on exact final target");
+    CHECK(scrub_host.published.load() - before_pub >= 3,
+          "rapid scrub publishes multiple frames instead of discarding them");
+    CHECK(scrub_host.black_frames.load() == 0,
+          "rapid scrub publishes zero black frames");
+
+    vex_engine_destroy(sc_eng);
+    vex_clear_global_texture_host();
+    std::cout << "Stage 9.6.7.3 seek coalescing unit tests: PASS\n";
   }
 
   std::remove(src_mp4.c_str());

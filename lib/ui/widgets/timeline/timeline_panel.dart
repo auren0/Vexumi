@@ -2347,6 +2347,9 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
     if (_autoScrollTicker.isActive) {
       _autoScrollTicker.stop();
     }
+    if (mounted) {
+      ref.read(playbackProvider.notifier).flushPendingSeek();
+    }
   }
 
   void _syncAutoScrollTicker() {
