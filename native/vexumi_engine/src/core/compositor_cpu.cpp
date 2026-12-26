@@ -164,10 +164,12 @@ std::vector<ResolvedLayer> gather_layers_at(
     MediaDecoderPool& decoder_pool,
     FrameCache* frame_cache,
     TextRenderer& text_renderer,
-    const std::function<bool()>& is_stale) {
+    const std::function<bool()>& is_stale,
+    bool scale_to_canvas) {
   // Share oriented frames only within this render and at identical source times.
   // Each independently timed clip keeps its own decoder-pool session.
-  using FrameKey = std::tuple<std::string_view, bool, int64_t, double>;
+  using FrameKey =
+      std::tuple<std::string_view, bool, int64_t, double, int32_t, int32_t>;
   std::map<FrameKey, std::shared_ptr<const BgraFrame>> decoded;
   std::vector<ResolvedLayer> layers;
   for (const auto& t : snapshot.tracks) {
@@ -202,12 +204,36 @@ std::vector<ResolvedLayer> gather_layers_at(
         const bool is_img = (clip.kind == ClipKind::Image);
         const int64_t src_us = is_img ? 0 : clip.source_in_us +
             static_cast<int64_t>(std::llround(static_cast<double>(local_us) * clip.speed));
-        const FrameKey key{clip.source_path, is_img, src_us, clip.speed};
+        int32_t max_w = 0;
+        int32_t max_h = 0;
+        if (scale_to_canvas && !is_img && canvas_width > 0 && canvas_height > 0) {
+          const double vis_x =
+              std::max(0.05, 1.0 - clip.crop.left - clip.crop.right);
+          const double vis_y =
+              std::max(0.05, 1.0 - clip.crop.top - clip.crop.bottom);
+          const double dest_w = std::max(0.02, clip.placement.width) *
+                                static_cast<double>(canvas_width);
+          const double dest_h = std::max(0.02, clip.placement.height) *
+                                static_cast<double>(canvas_height);
+          double need_w =
+              (dest_w * std::max(1.0, std::abs(eval_tr.scale_x))) / vis_x;
+          double need_h =
+              (dest_h * std::max(1.0, std::abs(eval_tr.scale_y))) / vis_y;
+          if (clip.placement.fill) {
+            const double max_dim = std::max(need_w, need_h) * 2.0;
+            need_w = max_dim;
+            need_h = max_dim;
+          }
+          max_w = std::clamp(static_cast<int32_t>(std::ceil(need_w)), 64, 7680);
+          max_h = std::clamp(static_cast<int32_t>(std::ceil(need_h)), 64, 4320);
+        }
+        const FrameKey key{clip.source_path, is_img, src_us, clip.speed, max_w,
+                           max_h};
         const auto shared = decoded.find(key);
         if (shared != decoded.end()) {
           frame = shared->second;
         } else if (auto dec = decoder_pool.get_video(clip.source_path, is_img, clip.id)) {
-          frame = dec->decode_frame_at(src_us, frame_cache);
+          frame = dec->decode_frame_at(src_us, frame_cache, max_w, max_h);
           if (frame && !frame->pixels.empty()) decoded.emplace(key, frame);
         }
       }

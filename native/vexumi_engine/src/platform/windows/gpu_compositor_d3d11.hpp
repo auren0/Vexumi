@@ -52,7 +52,8 @@ class GpuCompositorD3D11 {
                         int32_t target_height,
                         const std::function<bool()>& is_stale = nullptr,
                         bool* out_resized = nullptr,
-                        uint32_t background_argb = 0xFF000000);
+                        uint32_t background_argb = 0xFF000000,
+                        const std::function<void()>& wait_until_present = nullptr);
 
   bool render_frame(const TimelineSnapshot& snapshot,
                     int64_t time_us,

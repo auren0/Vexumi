@@ -17,11 +17,15 @@
 #include "compositor.hpp"
 #include "frame_cache.hpp"
 #include "media_decoder.hpp"
+#include "playback_grid.hpp"
+#include "prefetch_queue.hpp"
 #include "rational_time.hpp"
 #include "text_renderer.hpp"
 #include "timeline_model.hpp"
 
 #if defined(_WIN32)
+#include <windows.h>
+
 #include "platform/windows/audio_sink_wasapi.hpp"
 #include "platform/windows/gpu_compositor_d3d11.hpp"
 #endif
@@ -32,9 +36,41 @@ std::mutex g_host_mu;
 VexHostTextureCallbacks g_host_callbacks{};
 bool g_has_host = false;
 
+constexpr size_t kPrefetchQueueCapacity = 4;
+
+inline int64_t steady_now_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 }  // namespace
 
 struct VexEngine {
+  struct PrefetchedFrame {
+    std::shared_ptr<const vexumi::TimelineSnapshot> snapshot;
+    std::vector<vexumi::ResolvedLayer> layers;
+    uint64_t timeline_version = 0;
+    int64_t size_generation = 0;
+    int64_t seek_generation = 0;
+    int32_t preview_w = 0;
+    int32_t preview_h = 0;
+    int64_t decode_elapsed_us = 0;
+  };
+
+  struct PrefetchConfig {
+    uint64_t epoch = 0;
+    std::shared_ptr<const vexumi::TimelineSnapshot> snapshot;
+    uint64_t timeline_version = 0;
+    int64_t size_generation = 0;
+    int64_t seek_generation = 0;
+    int32_t preview_w = 1280;
+    int32_t preview_h = 720;
+    int32_t fps_num = 30;
+    int32_t fps_den = 1;
+    int64_t duration_us = 0;
+  };
+
   int32_t preview_width = 1280;
   int32_t preview_height = 720;
 
@@ -50,10 +86,12 @@ struct VexEngine {
 #if defined(_WIN32)
   vexumi::GpuCompositorD3D11 gpu_compositor;
   vexumi::AudioSinkWasapi audio_sink;
+  HANDLE render_wakeup_event = nullptr;
 #endif
 
   std::mutex timeline_mu;
-  vexumi::TimelineSnapshot snapshot;
+  std::shared_ptr<const vexumi::TimelineSnapshot> snapshot_ptr =
+      std::make_shared<vexumi::TimelineSnapshot>();
   std::string last_timeline_json;
   std::atomic<uint64_t> timeline_version{0};
   std::atomic<uint64_t> rendered_timeline_version{0};
@@ -75,6 +113,7 @@ struct VexEngine {
   std::atomic<int64_t> dropped_frames{0};
   std::atomic<bool> gpu_active{false};
   std::atomic<bool> hw_decode_active{false};
+  std::atomic<double> audio_clock_drift_ms{0.0};
 
   // Scrubbing diagnostics / coalescing
   std::atomic<int64_t> seek_generation{0};
@@ -86,15 +125,21 @@ struct VexEngine {
   std::atomic<int64_t> last_decode_us{0};
   std::atomic<bool> is_seeking{false};
 
-  // Playback timing (all protected by clock_mu for monotonic handoff)
+  // Playback timing (all protected by clock_mu)
   std::mutex clock_mu;
+  vexumi::PlaybackFrameGrid playback_grid;
   int64_t play_anchor_us = 0;
   int64_t last_play_target_us = 0;
-  std::chrono::steady_clock::time_point wall_anchor;
   int64_t audio_base_samples = 0;
   int32_t audio_last_chunk_frames = 0;
-  std::chrono::steady_clock::time_point audio_last_pull_time;
   bool audio_clock_engaged = false;
+
+  // Bounded look-ahead prefetch pipeline
+  std::mutex prefetch_cfg_mu;
+  PrefetchConfig prefetch_cfg;
+  vexumi::BoundedPrefetchQueue<PrefetchedFrame> prefetch_queue{
+      kPrefetchQueueCapacity};
+  std::thread prefetch_thread;
 
   // CPU pixel buffer double-buffer for PixelBufferTexture fallback
   std::mutex pixel_mu;
@@ -119,10 +164,14 @@ struct VexEngine {
   VexEngine(int32_t w, int32_t h, int32_t cache_mb)
       : preview_width(std::max(64, w)),
         preview_height(std::max(64, h)),
-        frame_cache(static_cast<size_t>(std::max(32, cache_mb)) * 1024ULL * 1024ULL),
+        frame_cache(static_cast<size_t>(std::max(32, cache_mb)) * 1024ULL *
+                    1024ULL),
         decoder_pool(true) {
     req_preview_w.store(preview_width);
     req_preview_h.store(preview_height);
+#if defined(_WIN32)
+    render_wakeup_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+#endif
   }
 
   ~VexEngine() {
@@ -131,7 +180,11 @@ struct VexEngine {
 #if defined(_WIN32)
     audio_sink.stop();
 #endif
-    cv.notify_all();
+    prefetch_queue.shutdown();
+    notify_render();
+    if (prefetch_thread.joinable()) {
+      prefetch_thread.join();
+    }
     if (render_thread.joinable()) {
       render_thread.join();
     }
@@ -141,12 +194,56 @@ struct VexEngine {
     }
 #if defined(_WIN32)
     gpu_compositor.shutdown();
+    if (render_wakeup_event) {
+      CloseHandle(render_wakeup_event);
+      render_wakeup_event = nullptr;
+    }
 #endif
   }
 
   void set_error(const std::string& msg) {
     std::lock_guard<std::mutex> lock(err_mu);
     last_error = msg;
+  }
+
+  void notify_render() {
+#if defined(_WIN32)
+    if (render_wakeup_event) {
+      SetEvent(render_wakeup_event);
+    }
+#endif
+    cv.notify_all();
+    prefetch_queue.notify_waiters();
+  }
+
+  std::shared_ptr<const vexumi::TimelineSnapshot> get_snapshot() {
+    std::lock_guard<std::mutex> lock(timeline_mu);
+    return snapshot_ptr;
+  }
+
+  void restart_prefetch_session(int64_t start_frame) {
+    auto snap = get_snapshot();
+    const uint64_t tl_ver = snap ? snap->version : timeline_version.load();
+    const int64_t sz_gen = size_generation.load();
+    const int64_t sk_gen = seek_generation.load();
+    const int32_t pw = std::max(64, req_preview_w.load());
+    const int32_t ph = std::max(64, req_preview_h.load());
+    const int32_t fn = std::max(1, fps_num.load());
+    const int32_t fd = std::max(1, fps_den.load());
+    const int64_t dur = timeline_duration_us.load();
+
+    std::lock_guard<std::mutex> lock(prefetch_cfg_mu);
+    const uint64_t new_epoch = prefetch_queue.start_session(start_frame);
+    prefetch_cfg.epoch = new_epoch;
+    prefetch_cfg.snapshot = std::move(snap);
+    prefetch_cfg.timeline_version = tl_ver;
+    prefetch_cfg.size_generation = sz_gen;
+    prefetch_cfg.seek_generation = sk_gen;
+    prefetch_cfg.preview_w = pw;
+    prefetch_cfg.preview_h = ph;
+    prefetch_cfg.fps_num = fn;
+    prefetch_cfg.fps_den = fd;
+    prefetch_cfg.duration_us = dur;
   }
 
   static const VexGpuFrame* on_obtain_gpu_frame(size_t /*w*/,
@@ -192,77 +289,295 @@ struct VexEngine {
     return &self->pixel_desc;
   }
 
-  void render_loop() {
-    while (!stop_requested.load()) {
-      int64_t target_us = 0;
-      bool playing = is_playing.load();
-      const bool was_dirty = dirty_frame.exchange(false);
-      bool need_render = false;
-      int64_t render_elapsed_us = 0;
-
-      if (playing) {
-        const int64_t dur = timeline_duration_us.load();
-        {
-          std::lock_guard<std::mutex> lock(clock_mu);
-          const auto now = std::chrono::steady_clock::now();
-          int64_t raw_target_us = 0;
-          if (audio_clock_engaged) {
-            const int64_t base_us =
-                play_anchor_us +
-                (audio_base_samples * 1000000LL) /
-                    vexumi::AudioMixer::kSampleRate;
-            const int64_t chunk_dur_us =
-                (static_cast<int64_t>(audio_last_chunk_frames) * 1000000LL) /
-                vexumi::AudioMixer::kSampleRate;
-            const int64_t since_pull_us = std::max<int64_t>(
-                0, std::chrono::duration_cast<std::chrono::microseconds>(
-                       now - audio_last_pull_time)
-                       .count());
-            raw_target_us = base_us + std::min(chunk_dur_us, since_pull_us);
-          } else {
-            const int64_t elapsed_us = std::max<int64_t>(
-                0, std::chrono::duration_cast<std::chrono::microseconds>(
-                       now - wall_anchor)
-                       .count());
-            raw_target_us = play_anchor_us + elapsed_us;
-          }
-          target_us = std::max<int64_t>(
-              0, std::max(last_play_target_us, raw_target_us));
-          last_play_target_us = target_us;
-        }
-        if (dur > 0 && target_us >= dur) {
-          target_us = dur;
-          {
-            std::lock_guard<std::mutex> lock(clock_mu);
-            last_play_target_us = dur;
-          }
-          is_playing.store(false);
-          playing = false;
+  template <typename AbortPred>
+  void wait_until_deadline_us(int64_t deadline_wall_us,
 #if defined(_WIN32)
-          audio_sink.stop();
+                              HANDLE high_res_timer,
 #endif
+                              AbortPred&& abort_pred) {
+    while (!abort_pred()) {
+      const int64_t rem_us = deadline_wall_us - steady_now_us();
+      if (rem_us <= 0) return;
+
+#if defined(_WIN32)
+      if (rem_us > 500 && high_res_timer) {
+        if (render_wakeup_event) {
+          ResetEvent(render_wakeup_event);
+          if (abort_pred()) return;
         }
-        position_us.store(target_us);
-        need_render = true;
-      } else if (was_dirty) {
-        target_us = position_us.load();
-        need_render = true;
+        // Wake ~400us before the exact deadline using the high-resolution
+        // waitable timer (0.5ms granularity regardless of system tick),
+        // then finish the final sub-millisecond tail with yield().
+        const int64_t sleep_us = std::min<int64_t>(rem_us - 400, 100000);
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(sleep_us) * 10LL;
+        if (SetWaitableTimer(high_res_timer, &due, 0, nullptr, nullptr,
+                             FALSE)) {
+          if (render_wakeup_event) {
+            HANDLE handles[2] = {high_res_timer, render_wakeup_event};
+            WaitForMultipleObjects(2, handles, FALSE, 150);
+          } else {
+            WaitForSingleObject(high_res_timer, 150);
+          }
+          continue;
+        }
+      }
+#else
+      if (rem_us > 2500) {
+        std::unique_lock<std::mutex> lock(cv_mu);
+        cv.wait_for(lock, std::chrono::microseconds(rem_us - 2000),
+                    [&]() { return abort_pred(); });
+        continue;
+      }
+#endif
+
+      std::this_thread::yield();
+    }
+  }
+
+  void prefetch_loop() {
+    while (!stop_requested.load()) {
+      uint64_t job_epoch = 0;
+      int64_t frame_idx = 0;
+      if (!prefetch_queue.wait_next_job(job_epoch, frame_idx)) {
+        break;
       }
 
-      if (need_render) {
+      PrefetchConfig cfg;
+      {
+        std::lock_guard<std::mutex> lock(prefetch_cfg_mu);
+        cfg = prefetch_cfg;
+      }
+      if (cfg.epoch != job_epoch || !cfg.snapshot) {
+        continue;
+      }
+
+      const int64_t target_us =
+          vexumi::frame_index_to_us(frame_idx, cfg.fps_num, cfg.fps_den);
+      if (cfg.duration_us > 0 && target_us >= cfg.duration_us) {
+        prefetch_queue.mark_eof(job_epoch);
+        continue;
+      }
+
+      auto is_stale = [&]() -> bool {
+        return stop_requested.load() || !is_playing.load() ||
+               prefetch_queue.current_epoch() != job_epoch ||
+               seek_generation.load() != cfg.seek_generation ||
+               timeline_version.load() != cfg.timeline_version ||
+               size_generation.load() != cfg.size_generation;
+      };
+      if (is_stale()) continue;
+
+      const auto dt0 = std::chrono::steady_clock::now();
+      auto layers = vexumi::gather_layers_at(
+          *cfg.snapshot, target_us, cfg.preview_w, cfg.preview_h, decoder_pool,
+          &frame_cache, text_renderer, is_stale, /*scale_to_canvas=*/true);
+      const auto dt1 = std::chrono::steady_clock::now();
+      if (is_stale()) continue;
+
+      PrefetchedFrame pf;
+      pf.snapshot = cfg.snapshot;
+      pf.layers = std::move(layers);
+      pf.timeline_version = cfg.timeline_version;
+      pf.size_generation = cfg.size_generation;
+      pf.seek_generation = cfg.seek_generation;
+      pf.preview_w = cfg.preview_w;
+      pf.preview_h = cfg.preview_h;
+      pf.decode_elapsed_us =
+          std::chrono::duration_cast<std::chrono::microseconds>(dt1 - dt0)
+              .count();
+      prefetch_queue.push(job_epoch, frame_idx, target_us, std::move(pf));
+    }
+  }
+
+  void render_loop() {
+#if defined(_WIN32)
+    HANDLE high_res_timer = nullptr;
+#if defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+    high_res_timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS);
+#endif
+    if (!high_res_timer) {
+      high_res_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    }
+#endif
+
+    while (!stop_requested.load()) {
+      if (is_playing.load()) {
+        dirty_frame.store(false);
+        const uint64_t epoch = prefetch_queue.current_epoch();
+        const int64_t dur = timeline_duration_us.load();
+        const int64_t start_seek_gen = seek_generation.load();
+
+        vexumi::PlaybackGridStep decision{};
+        {
+          std::lock_guard<std::mutex> lock(clock_mu);
+          if (!playback_grid.active()) {
+            const int32_t fn = std::max(1, fps_num.load());
+            const int32_t fd = std::max(1, fps_den.load());
+            playback_grid.reset(position_us.load(), fn, fd, steady_now_us());
+          }
+          decision = playback_grid.plan_next_frame(steady_now_us(), dur);
+        }
+
+        if (decision.reached_end) {
+          auto abort_end_wait = [&]() -> bool {
+            return stop_requested.load() || !is_playing.load() ||
+                   seek_generation.load() != start_seek_gen;
+          };
+          wait_until_deadline_us(decision.deadline_wall_us,
+#if defined(_WIN32)
+                                 high_res_timer,
+#endif
+                                 abort_end_wait);
+          if (!abort_end_wait()) {
+            if (decision.skipped_frames > 0) {
+              dropped_frames.fetch_add(decision.skipped_frames);
+            }
+            position_us.store(dur);
+            is_playing.store(false);
+            {
+              std::lock_guard<std::mutex> lock(clock_mu);
+              last_play_target_us = dur;
+              playback_grid.stop();
+            }
+            prefetch_queue.stop_session();
+#if defined(_WIN32)
+            audio_sink.stop();
+#endif
+            if (frames_rendered.load() == 0) {
+              dirty_frame.store(true);
+            }
+          }
+          continue;
+        }
+
+        auto abort_pop = [&]() -> bool {
+          return stop_requested.load() || !is_playing.load();
+        };
+
+        vexumi::BoundedPrefetchQueue<PrefetchedFrame>::Entry entry{};
+        if (!prefetch_queue.pop_for_frame(epoch, decision.frame_index, entry,
+                                          abort_pop)) {
+          continue;
+        }
+
+        const auto& pf = entry.payload;
+        if (!pf.snapshot) continue;
+
+        const int64_t present_frame_idx = entry.frame_index;
+        const int64_t present_target_us = entry.target_us;
+        const int64_t total_skipped =
+            decision.skipped_frames +
+            std::max<int64_t>(0, present_frame_idx - decision.frame_index);
+
+        auto is_stale = [&]() -> bool {
+          return stop_requested.load() || !is_playing.load() ||
+                 seek_generation.load() != pf.seek_generation ||
+                 timeline_version.load() != pf.timeline_version ||
+                 size_generation.load() != pf.size_generation;
+        };
+
+        auto get_deadline_us = [&]() -> int64_t {
+          std::lock_guard<std::mutex> lock(clock_mu);
+          return playback_grid.wall_deadline_for_media(present_target_us);
+        };
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto work_end = t0;
+        bool work_end_recorded = false;
+        auto wait_present = [&]() {
+          work_end = std::chrono::steady_clock::now();
+          work_end_recorded = true;
+          const int64_t deadline_us = get_deadline_us();
+          wait_until_deadline_us(deadline_us,
+#if defined(_WIN32)
+                                 high_res_timer,
+#endif
+                                 is_stale);
+        };
+
+        bool rendered = false;
+#if defined(_WIN32)
+        if (gpu_active.load()) {
+          bool resized = false;
+          rendered = gpu_compositor.composite_layers(
+              pf.layers, pf.preview_w, pf.preview_h, is_stale, &resized,
+              pf.snapshot->background_argb, wait_present);
+          if (resized) {
+            texture_recreations.fetch_add(1);
+          }
+        }
+#endif
+        if (!rendered && !gpu_active.load()) {
+          if (cpu_compositor.composite_layers(pf.layers, pf.preview_w,
+                                              pf.preview_h, pixel_back,
+                                              pf.snapshot->background_argb) &&
+              !is_stale()) {
+            wait_present();
+            if (!is_stale()) {
+              std::lock_guard<std::mutex> lock(pixel_mu);
+              if (!is_stale()) {
+                pixel_front.swap(pixel_back);
+                pixel_w = pf.preview_w;
+                pixel_h = pf.preview_h;
+                rendered = true;
+              }
+            }
+          }
+        }
+
+        const auto t1 =
+            work_end_recorded ? work_end : std::chrono::steady_clock::now();
+        const int64_t composite_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0)
+                .count();
+        last_composite_us.store(composite_us);
+
+        if (is_stale()) {
+          stale_frames_dropped.fetch_add(1);
+          if (!is_playing.load()) {
+            dirty_frame.store(true);
+          }
+        } else if (rendered) {
+          position_us.store(present_target_us);
+          {
+            std::lock_guard<std::mutex> lock(clock_mu);
+            playback_grid.commit_frame(present_frame_idx);
+            last_play_target_us = present_target_us;
+          }
+          if (total_skipped > 0) {
+            dropped_frames.fetch_add(total_skipped);
+          }
+          rendered_timeline_version.store(pf.timeline_version);
+          hw_decode_active.store(decoder_pool.any_hw_active());
+          frames_rendered.fetch_add(1);
+          last_decode_us.store(pf.decode_elapsed_us);
+          if (is_seeking.load()) {
+            last_seek_latency_us.store(pf.decode_elapsed_us + composite_us);
+            seek_completed.fetch_add(1);
+            is_seeking.store(false);
+          }
+          if (has_host && texture_id >= 0 && host.mark_frame_available) {
+            host.mark_frame_available(host.host_context, texture_id);
+          }
+        }
+        continue;
+      }
+
+      const bool was_dirty = dirty_frame.exchange(false);
+      if (was_dirty) {
+        const int64_t target_us = position_us.load();
         const int32_t pw = std::max(64, req_preview_w.load());
         const int32_t ph = std::max(64, req_preview_h.load());
         const int64_t render_size_gen = size_generation.load();
         const int64_t render_seek_gen = seek_generation.load();
-        vexumi::TimelineSnapshot snap;
-        {
-          std::lock_guard<std::mutex> lock(timeline_mu);
-          snap = snapshot;
-        }
-        const uint64_t render_tl_ver = snap.version;
+        auto snap = get_snapshot();
+        const uint64_t render_tl_ver = snap ? snap->version : 0;
 
         auto is_stale = [&]() -> bool {
-          return stop_requested.load() ||
+          return stop_requested.load() || is_playing.load() ||
                  seek_generation.load() != render_seek_gen ||
                  timeline_version.load() != render_tl_ver ||
                  size_generation.load() != render_size_gen;
@@ -271,16 +586,18 @@ struct VexEngine {
         const auto t0 = std::chrono::steady_clock::now();
         bool rendered = false;
 
-        auto layers = vexumi::gather_layers_at(
-            snap, target_us, pw, ph, decoder_pool, &frame_cache, text_renderer,
-            is_stale);
+        auto layers =
+            snap ? vexumi::gather_layers_at(
+                       *snap, target_us, pw, ph, decoder_pool, &frame_cache,
+                       text_renderer, is_stale, /*scale_to_canvas=*/true)
+                 : std::vector<vexumi::ResolvedLayer>{};
 
-        if (!is_stale()) {
+        if (!is_stale() && snap) {
 #if defined(_WIN32)
           if (gpu_active.load()) {
             bool resized = false;
             rendered = gpu_compositor.composite_layers(
-                layers, pw, ph, is_stale, &resized, snap.background_argb);
+                layers, pw, ph, is_stale, &resized, snap->background_argb);
             if (resized) {
               texture_recreations.fetch_add(1);
             }
@@ -288,7 +605,7 @@ struct VexEngine {
 #endif
           if (!rendered && !gpu_active.load()) {
             if (cpu_compositor.composite_layers(layers, pw, ph, pixel_back,
-                                                 snap.background_argb) &&
+                                                snap->background_argb) &&
                 !is_stale()) {
               std::lock_guard<std::mutex> lock(pixel_mu);
               if (!is_stale()) {
@@ -302,7 +619,7 @@ struct VexEngine {
         }
 
         const auto t1 = std::chrono::steady_clock::now();
-        render_elapsed_us =
+        const int64_t render_elapsed_us =
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0)
                 .count();
         last_composite_us.store(render_elapsed_us);
@@ -310,9 +627,9 @@ struct VexEngine {
         if (is_stale()) {
           stale_frames_dropped.fetch_add(1);
           dropped_frames.fetch_add(1);
-          // Keep the previous valid surface on screen and immediately render
-          // the newest timeline version / seek position on the next iteration.
-          dirty_frame.store(true);
+          if (!is_playing.load()) {
+            dirty_frame.store(true);
+          }
         } else if (rendered) {
           rendered_timeline_version.store(render_tl_ver);
           hw_decode_active.store(decoder_pool.any_hw_active());
@@ -327,26 +644,20 @@ struct VexEngine {
             host.mark_frame_available(host.host_context, texture_id);
           }
         }
+        continue;
       }
 
-      if (is_playing.load()) {
-        int32_t fn = std::max(1, fps_num.load());
-        int32_t fd = std::max(1, fps_den.load());
-        int64_t frame_period_us =
-            std::clamp((1000000LL * fd) / fn, int64_t{8000}, int64_t{100000});
-        int64_t wait_us =
-            std::max<int64_t>(1000, frame_period_us - render_elapsed_us);
-        std::unique_lock<std::mutex> lock(cv_mu);
-        cv.wait_for(lock, std::chrono::microseconds(wait_us), [this]() {
-          return stop_requested.load() || !is_playing.load() || dirty_frame.load();
-        });
-      } else {
-        std::unique_lock<std::mutex> lock(cv_mu);
-        cv.wait_for(lock, std::chrono::milliseconds(100), [this]() {
-          return stop_requested.load() || is_playing.load() || dirty_frame.load();
-        });
-      }
+      std::unique_lock<std::mutex> lock(cv_mu);
+      cv.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+        return stop_requested.load() || is_playing.load() || dirty_frame.load();
+      });
     }
+
+#if defined(_WIN32)
+    if (high_res_timer) {
+      CloseHandle(high_res_timer);
+    }
+#endif
   }
 };
 
@@ -401,6 +712,7 @@ extern "C" VEXUMI_API VexEngine* vex_engine_create(int32_t preview_width,
     }
   }
 
+  eng->prefetch_thread = std::thread(&VexEngine::prefetch_loop, eng);
   eng->render_thread = std::thread(&VexEngine::render_loop, eng);
   return eng;
 }
@@ -426,8 +738,16 @@ extern "C" VEXUMI_API void vex_engine_set_preview_size(VexEngine* engine,
   engine->req_preview_w.store(clamped_w);
   engine->req_preview_h.store(clamped_h);
   engine->size_generation.fetch_add(1);
+  if (engine->is_playing.load()) {
+    int64_t next_frame = 0;
+    {
+      std::lock_guard<std::mutex> lock(engine->clock_mu);
+      next_frame = engine->playback_grid.next_frame_index();
+    }
+    engine->restart_prefetch_session(next_frame);
+  }
   engine->dirty_frame.store(true);
-  engine->cv.notify_all();
+  engine->notify_render();
 }
 
 extern "C" VEXUMI_API bool vex_engine_sync_timeline_json(
@@ -441,39 +761,59 @@ extern "C" VEXUMI_API bool vex_engine_sync_timeline_json(
       return true;
     }
   }
-  vexumi::TimelineSnapshot parsed;
+  auto parsed = std::make_shared<vexumi::TimelineSnapshot>();
   std::string err;
-  if (!vexumi::TimelineSnapshot::parse_from_json(timeline_json, parsed, err)) {
+  if (!vexumi::TimelineSnapshot::parse_from_json(timeline_json, *parsed, err)) {
     engine->set_error(err);
     return false;
   }
   std::vector<std::string> active_clip_ids;
-  active_clip_ids.reserve(parsed.clips.size());
-  for (const auto& c : parsed.clips) {
+  active_clip_ids.reserve(parsed->clips.size());
+  for (const auto& c : parsed->clips) {
     if (!c.id.empty()) {
       active_clip_ids.push_back(c.id);
     }
   }
   engine->decoder_pool.sync_active_clips(active_clip_ids);
 
+  const int32_t new_fn = std::max(1, parsed->fps_num);
+  const int32_t new_fd = std::max(1, parsed->fps_den);
   {
     std::lock_guard<std::mutex> lock(engine->timeline_mu);
     const uint64_t next_ver = engine->timeline_version.fetch_add(1) + 1;
-    parsed.version = next_ver;
+    parsed->version = next_ver;
     engine->last_timeline_json = timeline_json;
-    engine->timeline_duration_us.store(parsed.total_duration_us);
-    engine->fps_num.store(parsed.fps_num);
-    engine->fps_den.store(parsed.fps_den);
-    engine->playback_master_gain.store(parsed.master_gain, std::memory_order_relaxed);
-    engine->snapshot = std::move(parsed);
+    engine->timeline_duration_us.store(parsed->total_duration_us);
+    engine->fps_num.store(new_fn);
+    engine->fps_den.store(new_fd);
+    engine->playback_master_gain.store(parsed->master_gain,
+                                       std::memory_order_relaxed);
+    engine->snapshot_ptr = std::move(parsed);
+  }
+  if (engine->is_playing.load()) {
+    int64_t next_frame = 0;
+    {
+      std::lock_guard<std::mutex> lock(engine->clock_mu);
+      if (engine->playback_grid.active() &&
+          (engine->playback_grid.fps_num() != new_fn ||
+           engine->playback_grid.fps_den() != new_fd)) {
+        const int64_t now_us = steady_now_us();
+        const int64_t media_us = engine->playback_grid.media_time_at(now_us);
+        engine->playback_grid.reset(media_us, new_fn, new_fd, now_us);
+      }
+      next_frame = engine->playback_grid.next_frame_index();
+    }
+    engine->restart_prefetch_session(next_frame);
   }
   engine->dirty_frame.store(true);
-  engine->cv.notify_all();
+  engine->notify_render();
   return true;
 }
 
 extern "C" VEXUMI_API bool vex_engine_preview_clip_geometry(
-    VexEngine* engine, const char* clip_id, const double geometry[8]) {
+    VexEngine* engine,
+    const char* clip_id,
+    const double geometry[8]) {
   if (!engine || !clip_id || !geometry) return false;
   for (size_t i = 0; i < 8; ++i) {
     if (!std::isfinite(geometry[i]) || geometry[i] < 0.0 || geometry[i] > 1.0) {
@@ -490,10 +830,12 @@ extern "C" VEXUMI_API bool vex_engine_preview_clip_geometry(
   }
   {
     std::lock_guard<std::mutex> lock(engine->timeline_mu);
-    auto& snap = engine->snapshot;
-    auto clip = std::find_if(snap.clips.begin(), snap.clips.end(),
+    if (!engine->snapshot_ptr) return false;
+    auto copy = std::make_shared<vexumi::TimelineSnapshot>(*engine->snapshot_ptr);
+    auto clip = std::find_if(
+        copy->clips.begin(), copy->clips.end(),
         [clip_id](const vexumi::TimelineClip& c) { return c.id == clip_id; });
-    if (clip == snap.clips.end() || !clip->placement.enabled) return false;
+    if (clip == copy->clips.end() || !clip->placement.enabled) return false;
     clip->crop = {geometry[0], geometry[1], geometry[2], geometry[3]};
     clip->placement.x = geometry[4];
     clip->placement.y = geometry[5];
@@ -501,16 +843,25 @@ extern "C" VEXUMI_API bool vex_engine_preview_clip_geometry(
     clip->placement.height = geometry[7];
     // Let the current frame finish while dragging. The dirty flag schedules
     // the newest geometry without starving preview during rapid edits.
+    engine->snapshot_ptr = std::move(copy);
     engine->last_timeline_json.clear();
   }
+  if (engine->is_playing.load()) {
+    int64_t next_frame = 0;
+    {
+      std::lock_guard<std::mutex> lock(engine->clock_mu);
+      next_frame = engine->playback_grid.next_frame_index();
+    }
+    engine->restart_prefetch_session(next_frame);
+  }
   engine->dirty_frame.store(true);
-  engine->cv.notify_all();
+  engine->notify_render();
   return true;
 }
 
 extern "C" VEXUMI_API void vex_engine_set_audio_gain(VexEngine* engine,
-                                                      float gain,
-                                                      bool monitor) {
+                                                     float gain,
+                                                     bool monitor) {
   if (!engine || !std::isfinite(gain)) return;
   auto& target = monitor ? engine->monitor_gain : engine->playback_master_gain;
   target.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
@@ -527,15 +878,22 @@ extern "C" VEXUMI_API void vex_engine_play(VexEngine* engine) {
     engine->position_us.store(0);
   }
 
+  const int32_t fn = std::max(1, engine->fps_num.load());
+  const int32_t fd = std::max(1, engine->fps_den.load());
+  const int64_t now_us = steady_now_us();
+  int64_t start_frame = 0;
   {
     std::lock_guard<std::mutex> lock(engine->clock_mu);
+    engine->playback_grid.reset(cur, fn, fd, now_us);
+    start_frame = engine->playback_grid.next_frame_index();
     engine->play_anchor_us = cur;
     engine->last_play_target_us = cur;
-    engine->wall_anchor = std::chrono::steady_clock::now();
     engine->audio_base_samples = 0;
     engine->audio_last_chunk_frames = 0;
     engine->audio_clock_engaged = false;
   }
+  engine->audio_clock_drift_ms.store(0.0, std::memory_order_relaxed);
+  engine->restart_prefetch_session(start_frame);
   engine->is_playing.store(true);
 
 #if defined(_WIN32)
@@ -548,55 +906,58 @@ extern "C" VEXUMI_API void vex_engine_play(VexEngine* engine) {
     int64_t block_us = 0;
     {
       std::lock_guard<std::mutex> lock(engine->clock_mu);
-      const auto now = std::chrono::steady_clock::now();
+      const int64_t pull_wall_us = steady_now_us();
       if (!engine->audio_clock_engaged) {
-        const int64_t elapsed_us = std::max<int64_t>(
-            0, std::chrono::duration_cast<std::chrono::microseconds>(
-                   now - engine->wall_anchor)
-                   .count());
         const int64_t handoff_us =
-            std::max(engine->last_play_target_us,
-                     engine->play_anchor_us + elapsed_us);
+            engine->playback_grid.media_time_at(pull_wall_us);
         engine->play_anchor_us = handoff_us;
         engine->last_play_target_us = handoff_us;
         engine->audio_base_samples = 0;
         engine->audio_last_chunk_frames = frame_count;
-        engine->audio_last_pull_time = now;
         engine->audio_clock_engaged = true;
         block_us = handoff_us;
       } else {
         engine->audio_base_samples += engine->audio_last_chunk_frames;
         engine->audio_last_chunk_frames = frame_count;
-        engine->audio_last_pull_time = now;
         block_us = engine->play_anchor_us +
                    (engine->audio_base_samples * 1000000LL) /
                        vexumi::AudioMixer::kSampleRate;
+        engine->playback_grid.sync_audio_clock(block_us, pull_wall_us);
+        engine->audio_clock_drift_ms.store(
+            engine->playback_grid.last_drift_ms(), std::memory_order_relaxed);
       }
     }
 
-    vexumi::TimelineSnapshot snap;
-    {
-      std::lock_guard<std::mutex> lock(engine->timeline_mu);
-      snap = engine->snapshot;
+    auto snap = engine->get_snapshot();
+    if (!snap) {
+      std::memset(out, 0, static_cast<size_t>(frame_count) * 8);
+      return;
     }
-    snap.master_gain = engine->playback_master_gain.load(std::memory_order_relaxed);
+    vexumi::TimelineSnapshot mix_snap = *snap;
+    mix_snap.master_gain =
+        engine->playback_master_gain.load(std::memory_order_relaxed);
     engine->audio_mixer.mix_block(
-        snap, block_us, frame_count, engine->decoder_pool, out,
+        mix_snap, block_us, frame_count, engine->decoder_pool, out,
         engine->monitor_gain.load(std::memory_order_relaxed), true);
   });
 #endif
 
-  engine->cv.notify_all();
+  engine->notify_render();
 }
 
 extern "C" VEXUMI_API void vex_engine_pause(VexEngine* engine) {
   if (!engine) return;
   engine->is_playing.store(false);
+  engine->prefetch_queue.stop_session();
 #if defined(_WIN32)
   engine->audio_sink.stop();
 #endif
+  {
+    std::lock_guard<std::mutex> lock(engine->clock_mu);
+    engine->playback_grid.stop();
+  }
   engine->dirty_frame.store(true);
-  engine->cv.notify_all();
+  engine->notify_render();
 }
 
 extern "C" VEXUMI_API void vex_engine_seek_us(VexEngine* engine,
@@ -610,17 +971,28 @@ extern "C" VEXUMI_API void vex_engine_seek_us(VexEngine* engine,
   engine->seek_requests.fetch_add(1);
   engine->seek_generation.fetch_add(1);
   engine->is_seeking.store(true);
+
+  const int32_t fn = std::max(1, engine->fps_num.load());
+  const int32_t fd = std::max(1, engine->fps_den.load());
+  const int64_t now_us = steady_now_us();
+  int64_t start_frame = vexumi::us_to_frame_index(clamped, fn, fd);
   {
     std::lock_guard<std::mutex> lock(engine->clock_mu);
     engine->play_anchor_us = clamped;
     engine->last_play_target_us = clamped;
-    engine->wall_anchor = std::chrono::steady_clock::now();
     engine->audio_base_samples = 0;
     engine->audio_last_chunk_frames = 0;
     engine->audio_clock_engaged = false;
+    if (engine->is_playing.load()) {
+      engine->playback_grid.reset(clamped, fn, fd, now_us);
+      start_frame = engine->playback_grid.next_frame_index();
+    }
+  }
+  if (engine->is_playing.load()) {
+    engine->restart_prefetch_session(start_frame);
   }
   engine->dirty_frame.store(true);
-  engine->cv.notify_all();
+  engine->notify_render();
 }
 
 extern "C" VEXUMI_API void vex_engine_step_frame(VexEngine* engine,
@@ -653,6 +1025,8 @@ extern "C" VEXUMI_API void vex_engine_get_playback_state(
   out_state->last_composite_us = engine->last_composite_us.load();
   out_state->frames_rendered = engine->frames_rendered.load();
   out_state->dropped_frames = engine->dropped_frames.load();
+  out_state->audio_clock_drift_ms =
+      engine->audio_clock_drift_ms.load(std::memory_order_relaxed);
   out_state->is_seeking = engine->is_seeking.load() ? 1 : 0;
   out_state->last_decode_us = engine->last_decode_us.load();
   out_state->seek_requests = engine->seek_requests.load();
@@ -674,13 +1048,10 @@ extern "C" VEXUMI_API bool vex_engine_render_frame_bgra(VexEngine* engine,
                                                         int32_t height,
                                                         uint8_t* out_bgra) {
   if (!engine || !out_bgra || width <= 0 || height <= 0) return false;
-  vexumi::TimelineSnapshot snap;
-  {
-    std::lock_guard<std::mutex> lock(engine->timeline_mu);
-    snap = engine->snapshot;
-  }
+  auto snap = engine->get_snapshot();
+  if (!snap) return false;
   std::vector<uint8_t> buf;
-  if (!engine->cpu_compositor.render_frame(snap, timestamp_us, width, height,
+  if (!engine->cpu_compositor.render_frame(*snap, timestamp_us, width, height,
                                            engine->decoder_pool,
                                            &engine->frame_cache,
                                            engine->text_renderer, buf)) {

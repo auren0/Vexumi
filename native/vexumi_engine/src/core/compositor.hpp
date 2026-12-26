@@ -39,7 +39,8 @@ std::vector<ResolvedLayer> gather_layers_at(
     MediaDecoderPool& decoder_pool,
     FrameCache* frame_cache,
     TextRenderer& text_renderer,
-    const std::function<bool()>& is_stale = nullptr);
+    const std::function<bool()>& is_stale = nullptr,
+    bool scale_to_canvas = false);
 
 class CompositorCpu {
  public:

@@ -1,6 +1,9 @@
 #include "vexumi_engine.h"
 
 #include "core/audio_mixer.hpp"
+#include "core/media_decoder.hpp"
+#include "core/playback_grid.hpp"
+#include "core/prefetch_queue.hpp"
 #include "core/surface_ring_policy.hpp"
 #include "core/timeline_model.hpp"
 #include "keyframe_curve_tests.hpp"
@@ -47,7 +50,9 @@ namespace {
 #define CHECK(cond, msg)                                                     \
   do {                                                                       \
     if (!(cond)) {                                                           \
-      std::cerr << "TEST FAILED: " << (msg) << " (" << #cond << ")\n";      \
+      std::cout.flush();                                                     \
+      std::cerr << "TEST FAILED: " << (msg) << " (" << #cond << ")\n"        \
+                << std::flush;                                               \
       return 1;                                                              \
     }                                                                        \
   } while (0)
@@ -468,6 +473,7 @@ int check_vertical_exports(VexEngine* engine, nlohmann::json timeline,
 }  // namespace
 
 int main() {
+  std::cout << std::unitbuf;
   namespace fs = std::filesystem;
   if (run_keyframe_curve_tests() != 0) return 1;
 
@@ -1492,6 +1498,144 @@ int main() {
     vex_clear_global_texture_host();
     CHECK(px_host.unregistered.load(),
           "CPU pixel texture unregistered on engine destroy");
+  }
+
+  // Stage 9.6.7.2 unit tests: frame grid pacer, bounded prefetch queue, and
+  // preview-sized sws_scale conversion without stale resolution cache hits.
+  {
+    // 1. Deterministic 600-iteration frame grid test (60 fps + 59.94 fps)
+    for (const auto& fps : std::array<std::pair<int32_t, int32_t>, 2>{
+             {{60, 1}, {60000, 1001}}}) {
+      vexumi::PlaybackFrameGrid grid;
+      const int64_t t0_us = 1000000;  // arbitrary monotonic start
+      const int64_t dur_us = vexumi::frame_index_to_us(700, fps.first, fps.second);
+      grid.reset(0, fps.first, fps.second, t0_us);
+
+      int64_t sim_wall_us = t0_us;
+      int64_t total_skipped = 0;
+      for (int64_t expected = 0; expected < 600; ++expected) {
+        const auto step = grid.plan_next_frame(sim_wall_us, dur_us);
+        CHECK(!step.reached_end, "grid should not reach end before 600 frames");
+        CHECK(step.frame_index == expected,
+              "grid produces exact sequential frame indices with zero skips or repeats");
+        CHECK(step.skipped_frames == 0,
+              "grid skips 0 frames under normal OS sleep oversleep");
+        total_skipped += step.skipped_frames;
+        // Simulate OS timer oversleep between 700us and 1800us every frame.
+        const int64_t oversleep_us = 700 + ((expected * 197) % 1101);
+        sim_wall_us = std::max(sim_wall_us, step.deadline_wall_us) + oversleep_us;
+        grid.commit_frame(step.frame_index);
+      }
+      CHECK(total_skipped == 0, "zero skipped frames across 600 iterations");
+      // Next deadline must still be anchored to exact grid (no accumulated oversleep drift).
+      const auto next_step = grid.plan_next_frame(sim_wall_us, dur_us);
+      const int64_t exact_600_us =
+          vexumi::frame_index_to_us(600, fps.first, fps.second);
+      CHECK(next_step.deadline_wall_us == t0_us + exact_600_us,
+            "absolute deadlines accumulate zero sleep-oversleep drift");
+    }
+
+    // 2. Audio clock PLL lock (jitter filtering + drift tracking + snap)
+    {
+      vexumi::PlaybackFrameGrid grid;
+      const int64_t t0 = 5000000;
+      grid.reset(0, 60, 1, t0);
+      for (int i = 1; i <= 200; ++i) {
+        const int64_t wall = t0 + i * 10000LL;
+        const int64_t jitter = (i % 2 == 0) ? 600 : -600;
+        const int64_t drift = i * 5;  // +500ppm audio faster than wall
+        grid.sync_audio_clock(i * 10000LL + drift + jitter, wall);
+      }
+      const int64_t media_at_2s = grid.media_time_at(t0 + 2000000LL);
+      CHECK(std::abs(media_at_2s - (2000000LL + 1000LL)) < 500,
+            "audio PLL tracks steady clock drift within 0.5ms while filtering jitter");
+      // Large 120ms jump should snap immediately.
+      grid.sync_audio_clock(2120000LL, t0 + 2000000LL);
+      CHECK(std::abs(grid.media_time_at(t0 + 2000000LL) - 2120000LL) < 100,
+            "audio clock snap handles >50ms discontinuity");
+    }
+
+    // 3. Catchup when behind by multiple frames & EOF detection
+    {
+      vexumi::PlaybackFrameGrid grid;
+      const int64_t t0 = 100000;
+      const int64_t dur = 1000000;  // 1s = 60 frames
+      grid.reset(0, 60, 1, t0);
+      grid.commit_frame(0);  // next is frame 1 (16667us)
+      // Jump wall clock ahead to 70ms (frame 4 is at 66667us, frame 5 at 83333us)
+      const auto catchup = grid.plan_next_frame(t0 + 70000, dur);
+      CHECK(!catchup.reached_end && catchup.frame_index == 4 &&
+                catchup.skipped_frames == 3,
+            "grid skips straight to current frame when >1 frame behind");
+      grid.commit_frame(catchup.frame_index);
+      const auto eof = grid.plan_next_frame(t0 + 1050000, dur);
+      CHECK(eof.reached_end && eof.target_us == dur,
+            "grid detects end-of-timeline cleanly");
+    }
+
+    // 4. BoundedPrefetchQueue concurrency, capacity bound, and catchup jump
+    {
+      vexumi::BoundedPrefetchQueue<int> q(4);
+      const uint64_t ep = q.start_session(0);
+      std::atomic<size_t> max_seen_size{0};
+      std::thread prod([&]() {
+        uint64_t job_ep = 0;
+        int64_t frame_idx = 0;
+        while (q.wait_next_job(job_ep, frame_idx)) {
+          if (frame_idx >= 80) {
+            q.mark_eof(job_ep);
+            continue;
+          }
+          q.push(job_ep, frame_idx, frame_idx * 16667, static_cast<int>(frame_idx));
+          const size_t cur_sz = q.size();
+          size_t prev = max_seen_size.load();
+          while (cur_sz > prev && !max_seen_size.compare_exchange_weak(prev, cur_sz)) {}
+        }
+      });
+      struct ProdGuard {
+        vexumi::BoundedPrefetchQueue<int>& queue;
+        std::thread& thread;
+        ~ProdGuard() {
+          queue.shutdown();
+          if (thread.joinable()) thread.join();
+        }
+      } prod_guard{q, prod};
+
+      vexumi::BoundedPrefetchQueue<int>::Entry e{};
+      for (int64_t f = 0; f < 30; ++f) {
+        CHECK(q.pop_for_frame(ep, f, e, []() { return false; }),
+              "prefetch queue yields sequential frame");
+        CHECK(e.frame_index == f && e.payload == f,
+              "prefetch queue preserves exact frame index and payload");
+        if (f % 10 == 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      }
+      // Jump ahead from 30 to 50 (simulating catchup skip)
+      CHECK(q.pop_for_frame(ep, 50, e, []() { return false; }),
+            "prefetch queue catches up cleanly on frame jump");
+      CHECK(e.frame_index == 50 && e.payload == 50,
+            "prefetch queue skips directly to jumped frame 50");
+      CHECK(max_seen_size.load() <= 4,
+            "prefetch queue never exceeds bounded capacity of 4 frames");
+    }
+
+    // 5. Preview-size sws_scale conversion & cache resolution isolation
+    {
+      vexumi::FrameCache cache(32ULL * 1024 * 1024);
+      vexumi::VideoSourceDecoder dec(src_mp4, false, false);
+      CHECK(dec.is_open(), "open synthetic mp4 for scaled decode check");
+      auto half = dec.decode_frame_at(100000, &cache, 320, 180);
+      CHECK(half && half->width == 320 && half->height == 180,
+            "preview sws_scale decodes directly to requested 320x180 size");
+      CHECK(count_non_black_pixels(half->pixels.data(), half->pixels.size()) > 10000,
+            "preview-scaled frame is non-black");
+      // Requesting full resolution at the same timestamp must not return 320x180.
+      auto full = dec.decode_frame_at(100000, &cache, 640, 360);
+      CHECK(full && full->width == 640 && full->height == 360,
+            "full-res decode after preview decode returns 640x360 without stale cache hit");
+    }
+    std::cout << "Stage 9.6.7.2 frame grid & prefetch unit tests: PASS\n";
   }
 
   std::remove(src_mp4.c_str());

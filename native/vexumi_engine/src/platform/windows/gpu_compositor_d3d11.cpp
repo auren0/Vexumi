@@ -520,7 +520,8 @@ bool GpuCompositorD3D11::composite_layers(
     int32_t target_height,
     const std::function<bool()>& is_stale,
     bool* out_resized,
-    uint32_t background_argb) {
+    uint32_t background_argb,
+    const std::function<void()>& wait_until_present) {
   if (out_resized) *out_resized = false;
   if (is_stale && is_stale()) return false;
 
@@ -677,6 +678,13 @@ bool GpuCompositorD3D11::composite_layers(
 
   if (is_stale && is_stale()) {
     return false;
+  }
+
+  if (wait_until_present) {
+    wait_until_present();
+    if (is_stale && is_stale()) {
+      return false;
+    }
   }
 
   {
