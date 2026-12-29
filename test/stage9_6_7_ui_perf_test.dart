@@ -21,6 +21,7 @@ class _TickingFakeEngine extends EngineController {
       : super(initialWidth: 320, initialHeight: 180, cacheBudgetMb: 32);
 
   bool playing = false;
+  bool freezePosition = false;
   int positionUs = 0;
 
   @override
@@ -52,7 +53,7 @@ class _TickingFakeEngine extends EngineController {
 
   @override
   EnginePlaybackSnapshot readPlaybackState() {
-    if (playing) {
+    if (playing && !freezePosition) {
       positionUs += 16667;
     }
     return EnginePlaybackSnapshot(
@@ -213,6 +214,46 @@ void main() {
     playback.pause();
     expect(playback.isUsingVsyncTicker, isFalse);
   });
+
+  testWidgets(
+    'high-refresh display (>90 Hz) demand-gates vsync frames so unchanged ticks do not schedule extra frames',
+    (tester) async {
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: buildVexumiTheme(),
+            home: const Scaffold(body: VideoPreviewPane()),
+          ),
+        ),
+      );
+
+      final playback = container.read(playbackProvider.notifier);
+      playback.debugDisplayRefreshRateOverride = 300.0;
+      addTearDown(() => playback.debugDisplayRefreshRateOverride = null);
+
+      playback.play();
+      expect(playback.isUsingVsyncTicker, isTrue);
+      expect(playback.isDemandGatedHighRefresh, isTrue);
+
+      // When engine positionUs does not change, no extra Flutter frame is scheduled.
+      engine.freezePosition = true;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 12));
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      // As soon as engine advances positionUs, playhead commits on next vsync.
+      engine.freezePosition = false;
+      final startUs = playback.playheadUs.value;
+      await tester.pump(const Duration(milliseconds: 5));
+      await tester.pump(const Duration(milliseconds: 5));
+      expect(playback.playheadUs.value, greaterThan(startUs));
+
+      playback.pause();
+      expect(playback.isUsingVsyncTicker, isFalse);
+      expect(playback.isDemandGatedHighRefresh, isFalse);
+    },
+  );
 
   testWidgets(
     'changing unrelated settings does not rebuild VexumiApp; theme/font/language do',

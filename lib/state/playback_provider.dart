@@ -109,6 +109,9 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   final ValueNotifier<int> playheadUs = ValueNotifier<int>(0);
   Ticker? _playbackTicker;
   Timer? _pollTimer;
+  int? _highRefreshFrameCallbackId;
+  bool _highRefreshVsyncActive = false;
+  EnginePlaybackSnapshot? _pendingHighRefreshSnap;
   int _lastProfilerUpdateUs = 0;
   final Stopwatch _profilerClock = Stopwatch();
   int? _seekFrameCallbackId;
@@ -119,7 +122,14 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   int debugEngineSeekCount = 0;
 
   @visibleForTesting
-  bool get isUsingVsyncTicker => _playbackTicker?.isActive ?? false;
+  double? debugDisplayRefreshRateOverride;
+
+  @visibleForTesting
+  bool get isUsingVsyncTicker =>
+      (_playbackTicker?.isActive ?? false) || _highRefreshVsyncActive;
+
+  @visibleForTesting
+  bool get isDemandGatedHighRefresh => _highRefreshVsyncActive;
 
   @override
   PlaybackUiState build() {
@@ -387,7 +397,26 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     _playbackTicker = null;
     _pollTimer?.cancel();
     _pollTimer = null;
+    _highRefreshVsyncActive = false;
+    _pendingHighRefreshSnap = null;
+    final cbId = _highRefreshFrameCallbackId;
+    _highRefreshFrameCallbackId = null;
+    if (cbId != null) {
+      _tryScheduler()?.cancelFrameCallbackWithId(cbId);
+    }
     _profilerClock.stop();
+  }
+
+  double _currentDisplayRefreshRate() {
+    final override = debugDisplayRefreshRateOverride;
+    if (override != null) return override;
+    try {
+      final displays = PlatformDispatcher.instance.displays;
+      if (displays.isNotEmpty) {
+        return displays.first.refreshRate;
+      }
+    } catch (_) {}
+    return 60.0;
   }
 
   void _startPolling() {
@@ -397,8 +426,21 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
       ..start();
     _lastProfilerUpdateUs = 0;
     if (_tryScheduler() != null) {
-      // Drive playhead & timecode strictly on display vsync instead of a 24 ms timer.
-      _playbackTicker = Ticker(_onPlaybackTick)..start();
+      if (_currentDisplayRefreshRate() > 90.0) {
+        // High-refresh-rate displays (120–300 Hz): an unconditional Ticker
+        // forces Flutter to rasterize and SwapBuffers on every display vsync
+        // even when video positionUs has not changed, saturating ANGLE/DWM and
+        // hurting 60 fps frame pacing. Poll atomic engine state cheaply and
+        // schedule a vsync frame only when positionUs or playback state changes.
+        _highRefreshVsyncActive = true;
+        _pollTimer = Timer.periodic(
+          const Duration(milliseconds: 3),
+          (_) => _pollHighRefreshEnginePlayback(),
+        );
+      } else {
+        // Drive playhead & timecode strictly on display vsync instead of a 24 ms timer.
+        _playbackTicker = Ticker(_onPlaybackTick)..start();
+      }
     } else {
       // Headless unit test fallback when no Flutter SchedulerBinding is bound.
       _pollTimer = Timer.periodic(
@@ -416,7 +458,7 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     _pollEnginePlayback();
   }
 
-  void _pollEnginePlayback() {
+  void _pollHighRefreshEnginePlayback() {
     if (!ref.mounted) {
       _stopPolling();
       return;
@@ -424,6 +466,44 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     final engine = ref.read(engineControllerProvider);
     if (!engine.isNativeReady) return;
     final snap = engine.readPlaybackState();
+    final needsPlayhead = playheadUs.value != snap.positionUs;
+    final needsStop = !snap.isPlaying && state.isPlaying;
+    final showProfiler = ref.read(settingsProvider).showProfiler;
+    final needsProfiler = showProfiler &&
+        (_profilerClock.elapsedMicroseconds - _lastProfilerUpdateUs >= 160000);
+    if (!needsPlayhead && !needsStop && !needsProfiler) {
+      return;
+    }
+    _pendingHighRefreshSnap = snap;
+    if (_highRefreshFrameCallbackId != null) return;
+    final scheduler = _tryScheduler();
+    if (scheduler == null) {
+      _pendingHighRefreshSnap = null;
+      _commitPlaybackSnapshot(snap);
+      return;
+    }
+    _highRefreshFrameCallbackId = scheduler.scheduleFrameCallback((_) {
+      _highRefreshFrameCallbackId = null;
+      final latest = _pendingHighRefreshSnap;
+      _pendingHighRefreshSnap = null;
+      if (latest != null && ref.mounted) {
+        _commitPlaybackSnapshot(latest);
+      }
+    });
+    scheduler.ensureVisualUpdate();
+  }
+
+  void _pollEnginePlayback() {
+    if (!ref.mounted) {
+      _stopPolling();
+      return;
+    }
+    final engine = ref.read(engineControllerProvider);
+    if (!engine.isNativeReady) return;
+    _commitPlaybackSnapshot(engine.readPlaybackState());
+  }
+
+  void _commitPlaybackSnapshot(EnginePlaybackSnapshot snap) {
     if (playheadUs.value != snap.positionUs) {
       playheadUs.value = snap.positionUs;
     }
