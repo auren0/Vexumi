@@ -93,6 +93,7 @@ class _LeftBrowserPanelState extends ConsumerState<LeftBrowserPanel> {
 
     return Material(
       color: c.surface,
+      animationDuration: Duration.zero,
       child: Stack(
         children: [
           Column(

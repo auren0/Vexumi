@@ -640,9 +640,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
     final snapEnabled =
         ref.watch(settingsProvider.select((st) => st.snapEnabled));
     final s = AppStrings(lang);
-    final c = VexumiColors.of(context);
     final windowDrop = ref.watch(windowDropProvider);
-    final fontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
     _ensureProjectLookups(project);
 
     final headerWidth = widget.isCompact ? 112.0 : 172.0;
@@ -668,8 +666,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
       onFocusChange: playbackNotifier.setTimelineFocused,
       child: Listener(
         onPointerDown: (_) => _takeFocusOnPointerDown(),
-        child: Material(
-      color: c.surface,
+        child: _ThemedTimelineSurface(
       child: Stack(
         children: [
           Column(
@@ -738,23 +735,29 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                       width: headerWidth,
                       child: Column(
                         children: [
-                          Container(
-                            height: _rulerHeight,
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
-                            alignment: Alignment.centerLeft,
-                            decoration: BoxDecoration(
-                              color: c.surfaceElevated,
-                              border: Border(
-                                right: BorderSide(color: c.border),
-                                bottom: BorderSide(color: c.border),
-                              ),
-                            ),
-                            child: TimelineModeSwitch(
-                              graphMode: false,
-                              onChanged: _setGraphMode,
-                              isRu: s.isRu,
-                              compact: widget.isCompact,
-                            ),
+                          Builder(
+                            builder: (ctx) {
+                              final c = VexumiColors.of(ctx);
+                              return Container(
+                                height: _rulerHeight,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 6),
+                                alignment: Alignment.centerLeft,
+                                decoration: BoxDecoration(
+                                  color: c.surfaceElevated,
+                                  border: Border(
+                                    right: BorderSide(color: c.border),
+                                    bottom: BorderSide(color: c.border),
+                                  ),
+                                ),
+                                child: TimelineModeSwitch(
+                                  graphMode: false,
+                                  onChanged: _setGraphMode,
+                                  isRu: s.isRu,
+                                  compact: widget.isCompact,
+                                ),
+                              );
+                            },
                           ),
                           Expanded(
                             child: Listener(
@@ -947,20 +950,33 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                                                       child: SizedBox(
                                                       height: _rulerHeight,
                                                       width: totalWidth,
-                                                      child: CustomPaint(
-                                                        painter:
-                                                            _TimeRulerPainter(
-                                                          pxPerSec: pxPerSec,
-                                                          visibleStartUs:
-                                                              visibleStartUs,
-                                                          visibleEndUs:
-                                                              visibleEndUs,
-                                                          markers:
-                                                              project.markers,
-                                                          palette: c,
-                                                          fontFamily:
-                                                              fontFamily,
-                                                        ),
+                                                      child: Builder(
+                                                        builder: (ctx) {
+                                                          final c =
+                                                              VexumiColors.of(
+                                                                  ctx);
+                                                          final fontFamily =
+                                                              Theme.of(ctx)
+                                                                  .textTheme
+                                                                  .bodyMedium
+                                                                  ?.fontFamily;
+                                                          return CustomPaint(
+                                                            painter:
+                                                                _TimeRulerPainter(
+                                                              pxPerSec:
+                                                                  pxPerSec,
+                                                              visibleStartUs:
+                                                                  visibleStartUs,
+                                                              visibleEndUs:
+                                                                  visibleEndUs,
+                                                              markers: project
+                                                                  .markers,
+                                                              palette: c,
+                                                              fontFamily:
+                                                                  fontFamily,
+                                                            ),
+                                                          );
+                                                        },
                                                       ),
                                                       ),
                                                     ),
@@ -2284,9 +2300,14 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                                                   top: _rulerHeight,
                                                   bottom: 0,
                                                   child: IgnorePointer(
-                                                    child: Container(
-                                                      width: 1.5,
-                                                      color: c.snapGuide,
+                                                    child: Builder(
+                                                      builder: (ctx) =>
+                                                          Container(
+                                                        width: 1.5,
+                                                        color:
+                                                            VexumiColors.of(ctx)
+                                                                .snapGuide,
+                                                      ),
                                                     ),
                                                   ),
                                                 ),
@@ -2300,14 +2321,17 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                                     Positioned.fill(
                                       child: IgnorePointer(
                                         child: RepaintBoundary(
-                                          child: CustomPaint(
-                                            painter: _PlayheadPainter(
-                                              playheadUs:
-                                                  playbackNotifier.playheadUs,
-                                              scrollController: _hScroll,
-                                              pxPerSec: pxPerSec,
-                                              rulerHeight: _rulerHeight,
-                                              color: c.playhead,
+                                          child: Builder(
+                                            builder: (ctx) => CustomPaint(
+                                              painter: _PlayheadPainter(
+                                                playheadUs:
+                                                    playbackNotifier.playheadUs,
+                                                scrollController: _hScroll,
+                                                pxPerSec: pxPerSec,
+                                                rulerHeight: _rulerHeight,
+                                                color: VexumiColors.of(ctx)
+                                                    .playhead,
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -2329,39 +2353,44 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
           if (isExternalHoveringTimeline)
             Positioned.fill(
               child: IgnorePointer(
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: c.primary.withValues(alpha: 0.10),
-                    border: Border.all(color: c.primary, width: 2),
-                  ),
-                  alignment: Alignment.center,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 16, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: c.surfaceElevated.withValues(alpha: 0.94),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: c.primary),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(FluentIcons.arrow_download_20_regular,
-                            color: c.primary, size: 20),
-                        const SizedBox(width: 10),
-                        Text(
-                          s.isRu
-                              ? 'Отпустите файлы для размещения на таймлайне'
-                              : 'Drop files here to place on timeline',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: c.textPrimary,
-                          ),
+                child: Builder(
+                  builder: (ctx) {
+                    final c = VexumiColors.of(ctx);
+                    return Container(
+                      decoration: BoxDecoration(
+                        color: c.primary.withValues(alpha: 0.10),
+                        border: Border.all(color: c.primary, width: 2),
+                      ),
+                      alignment: Alignment.center,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: c.surfaceElevated.withValues(alpha: 0.94),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.primary),
                         ),
-                      ],
-                    ),
-                  ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(FluentIcons.arrow_download_20_regular,
+                                color: c.primary, size: 20),
+                            const SizedBox(width: 10),
+                            Text(
+                              s.isRu
+                                  ? 'Отпустите файлы для размещения на таймлайне'
+                                  : 'Drop files here to place on timeline',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ),
             ),
@@ -3262,8 +3291,6 @@ class _TrackLane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final c = VexumiColors.of(context);
-
     return DragTarget<Object>(
       onWillAcceptWithDetails: (details) {
         if (track.locked) return false;
@@ -3306,22 +3333,10 @@ class _TrackLane extends ConsumerWidget {
           onPanUpdate: (d) => onMarqueeUpdate(d.globalPosition),
           onPanEnd: (_) => onMarqueeEnd(),
           onPanCancel: onMarqueeEnd,
-          child: Container(
+          child: _ThemedTrackLaneBox(
             height: trackHeight,
-            decoration: BoxDecoration(
-              color: isDropHover
-                  ? c.primaryMuted
-                  : (track.locked ? c.trackLockedBg : c.background),
-              border: Border(
-                top: isDropHover
-                    ? BorderSide(color: c.primary, width: 1)
-                    : BorderSide.none,
-                bottom: BorderSide(
-                  color: isDropHover ? c.primary : c.borderSubtle,
-                  width: 1,
-                ),
-              ),
-            ),
+            isDropHover: isDropHover,
+            locked: track.locked,
             child: Stack(
               clipBehavior: Clip.none,
               children: [
@@ -3335,12 +3350,17 @@ class _TrackLane extends ConsumerWidget {
                     ),
                     height: trackHeight - 8,
                     child: IgnorePointer(
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: c.primary.withValues(alpha: 0.28),
-                          borderRadius: BorderRadius.circular(7),
-                          border: Border.all(color: c.primary, width: 1.5),
-                        ),
+                      child: Builder(
+                        builder: (ctx) {
+                          final c = VexumiColors.of(ctx);
+                          return Container(
+                            decoration: BoxDecoration(
+                              color: c.primary.withValues(alpha: 0.28),
+                              borderRadius: BorderRadius.circular(7),
+                              border: Border.all(color: c.primary, width: 1.5),
+                            ),
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -3378,24 +3398,12 @@ class _TrackLane extends ConsumerWidget {
                           audioPart.timelineEndUs >
                               videoPart.timelineEndUs + 1000;
 
-                      final clipColor = switch (clip.kind) {
-                        ClipKind.video => c.videoClip,
-                        ClipKind.image => c.imageClip,
-                        ClipKind.audio => c.audioClip,
-                        ClipKind.text => c.textClip,
-                      };
-                      final partnerColor = isGroupPartnerSelected
-                          ? c.success
-                          : (isLinkedPartnerSelected ? c.secondary : null);
-
                       return _TimelineClipWidget(
                         key: ValueKey(clip.id),
                         clip: clip,
                         asset: clip.assetId != null
                             ? assetsById[clip.assetId!]
                             : null,
-                        clipColor: clipColor,
-                        partnerColor: partnerColor,
                         strings: strings,
                         trackLocked: track.locked,
                         trackHeight: trackHeight,
@@ -3491,8 +3499,6 @@ class _TimelineClipWidget extends StatefulWidget {
     super.key,
     required this.clip,
     required this.asset,
-    required this.clipColor,
-    this.partnerColor,
     required this.strings,
     required this.trackLocked,
     required this.trackHeight,
@@ -3540,8 +3546,6 @@ class _TimelineClipWidget extends StatefulWidget {
 
   final TimelineClip clip;
   final MediaAsset? asset;
-  final Color clipColor;
-  final Color? partnerColor;
   final AppStrings strings;
   final bool trackLocked;
   final double trackHeight;
@@ -3845,9 +3849,6 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
         math.max(18.0, (_effectiveDurUs / 1000000.0) * widget.pxPerSec);
     final topPx = 4.0 + (widget.previewTrackDelta * widget.trackHeight);
 
-    final baseColor = widget.clipColor;
-    final partnerColor = widget.partnerColor;
-
     final thumbFile = _cachedThumbFile;
     final hasThumb = _cachedThumbExists && thumbFile != null;
     final peaks = widget.asset?.waveformPeaks ?? const [];
@@ -3899,43 +3900,11 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
               },
         onPanEnd: widget.trackLocked ? null : (_) => widget.onMoveEnd(),
         onPanCancel: widget.trackLocked ? null : () => widget.onMoveEnd(),
-        child: Container(
-          decoration: BoxDecoration(
-            color: baseColor.withValues(alpha: 0.85),
-            borderRadius: BorderRadius.circular(7),
-          ),
-          foregroundDecoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(
-              color: widget.isSelected
-                  ? _kSelectionBlue
-                  : (partnerColor ?? baseColor.withValues(alpha: 0.95)),
-              width: widget.isSelected
-                  ? 2.5
-                  : ((widget.isGroupPartnerSelected ||
-                          widget.isLinkedPartnerSelected)
-                      ? 2.0
-                      : 1.0),
-            ),
-            boxShadow: widget.isSelected
-                ? [
-                    BoxShadow(
-                      color: _kSelectionBlue.withValues(alpha: 0.55),
-                      blurRadius: 7,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : (widget.isGroupPartnerSelected && partnerColor != null
-                    ? [
-                        BoxShadow(
-                          color: partnerColor.withValues(alpha: 0.42),
-                          blurRadius: 5,
-                          spreadRadius: 0.5,
-                        ),
-                      ]
-                    : null),
-          ),
-          clipBehavior: Clip.antiAlias,
+        child: _ThemedClipFrame(
+          clipKind: widget.clip.kind,
+          isSelected: widget.isSelected,
+          isGroupPartnerSelected: widget.isGroupPartnerSelected,
+          isLinkedPartnerSelected: widget.isLinkedPartnerSelected,
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -4054,13 +4023,15 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
                   bottom: 2,
                   height: 12,
                   child: IgnorePointer(
-                    child: CustomPaint(
-                      painter: _ClipKeyframesPainter(
-                        offsetsUs: widget.clip.transform.allKeyframeOffsetsUs,
-                        durationUs: _effectiveDurUs,
-                        pxPerSec: widget.pxPerSec,
-                        color: VexumiColors.of(context).warning,
-                        isSelected: widget.isSelected,
+                    child: Builder(
+                      builder: (ctx) => CustomPaint(
+                        painter: _ClipKeyframesPainter(
+                          offsetsUs: widget.clip.transform.allKeyframeOffsetsUs,
+                          durationUs: _effectiveDurUs,
+                          pxPerSec: widget.pxPerSec,
+                          color: VexumiColors.of(ctx).warning,
+                          isSelected: widget.isSelected,
+                        ),
                       ),
                     ),
                   ),
@@ -4216,6 +4187,126 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
         ),
         ),
       ),
+    );
+  }
+}
+
+class _ThemedTimelineSurface extends StatelessWidget {
+  const _ThemedTimelineSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: VexumiColors.of(context).surface,
+      animationDuration: Duration.zero,
+      child: child,
+    );
+  }
+}
+
+class _ThemedTrackLaneBox extends StatelessWidget {
+  const _ThemedTrackLaneBox({
+    required this.height,
+    required this.isDropHover,
+    required this.locked,
+    required this.child,
+  });
+
+  final double height;
+  final bool isDropHover;
+  final bool locked;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VexumiColors.of(context);
+    return Container(
+      height: height,
+      decoration: BoxDecoration(
+        color: isDropHover
+            ? c.primaryMuted
+            : (locked ? c.trackLockedBg : c.background),
+        border: Border(
+          top: isDropHover
+              ? BorderSide(color: c.primary, width: 1)
+              : BorderSide.none,
+          bottom: BorderSide(
+            color: isDropHover ? c.primary : c.borderSubtle,
+            width: 1,
+          ),
+        ),
+      ),
+      child: child,
+    );
+  }
+}
+
+class _ThemedClipFrame extends StatelessWidget {
+  const _ThemedClipFrame({
+    required this.clipKind,
+    required this.isSelected,
+    required this.isGroupPartnerSelected,
+    required this.isLinkedPartnerSelected,
+    required this.child,
+  });
+
+  final ClipKind clipKind;
+  final bool isSelected;
+  final bool isGroupPartnerSelected;
+  final bool isLinkedPartnerSelected;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VexumiColors.of(context);
+    final baseColor = switch (clipKind) {
+      ClipKind.video => c.videoClip,
+      ClipKind.image => c.imageClip,
+      ClipKind.audio => c.audioClip,
+      ClipKind.text => c.textClip,
+    };
+    final partnerColor = isGroupPartnerSelected
+        ? c.success
+        : (isLinkedPartnerSelected ? c.secondary : null);
+    return Container(
+      decoration: BoxDecoration(
+        color: baseColor.withValues(alpha: 0.85),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(
+          color: isSelected
+              ? _kSelectionBlue
+              : (partnerColor ?? baseColor.withValues(alpha: 0.95)),
+          width: isSelected
+              ? 2.5
+              : ((isGroupPartnerSelected || isLinkedPartnerSelected)
+                  ? 2.0
+                  : 1.0),
+        ),
+        boxShadow: isSelected
+            ? [
+                BoxShadow(
+                  color: _kSelectionBlue.withValues(alpha: 0.55),
+                  blurRadius: 7,
+                  spreadRadius: 1,
+                ),
+              ]
+            : (isGroupPartnerSelected && partnerColor != null
+                ? [
+                    BoxShadow(
+                      color: partnerColor.withValues(alpha: 0.42),
+                      blurRadius: 5,
+                      spreadRadius: 0.5,
+                    ),
+                  ]
+                : null),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: child,
     );
   }
 }

@@ -60,59 +60,17 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
         .project;
     final clip = project.clipById(selectedId);
     final notifier = ref.read(projectProvider.notifier);
-    final c = VexumiColors.of(context);
 
     _syncTextController(clip);
 
-    return Material(
-      color: c.surface,
+    return _ThemedInspectorSurface(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Container(
-            height: 40,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            alignment: Alignment.centerLeft,
-            decoration: BoxDecoration(
-              border: Border(bottom: BorderSide(color: c.borderSubtle)),
-            ),
-            child: Row(
-              children: [
-                Icon(FluentIcons.options_20_regular,
-                    size: 16, color: c.textSecondary),
-                const SizedBox(width: 8),
-                Text(
-                  s.inspector,
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13.5,
-                    color: c.textPrimary,
-                  ),
-                ),
-              ],
-            ),
-          ),
+          _InspectorHeader(title: s.inspector),
           Expanded(
             child: clip == null
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(FluentIcons.options_24_regular,
-                              size: 32, color: c.textMuted),
-                          const SizedBox(height: 10),
-                          Text(
-                            s.selectClipHint,
-                            textAlign: TextAlign.center,
-                            style:
-                                TextStyle(color: c.textMuted, fontSize: 12.5),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
+                ? _InspectorEmptyState(hint: s.selectClipHint)
                 : Builder(
                     builder: (context) {
                       final sections = <WidgetBuilder>[
@@ -195,39 +153,46 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                             ),
                           ),
                         ),
-                        Row(
-                          children: [
-                            Text(s.textColor,
-                                style: const TextStyle(fontSize: 12)),
-                            const Spacer(),
-                            for (final argb in const [
-                              0xFFFFFFFF,
-                              0xFF00C2FF,
-                              0xFFFACC15,
-                              0xFFEF4444,
-                              0xFF10B981,
-                            ])
-                              GestureDetector(
-                                onTap: () => notifier.updateClip(clip.copyWith(
-                                    textData: clip.textData!
-                                        .copyWith(colorArgb: argb))),
-                                child: Container(
-                                  width: 22,
-                                  height: 22,
-                                  margin: const EdgeInsets.only(left: 6),
-                                  decoration: BoxDecoration(
-                                    color: Color(argb),
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: clip.textData!.colorArgb == argb
-                                          ? c.primary
-                                          : c.border,
-                                      width: 2,
+                        Builder(
+                          builder: (ctx) {
+                            final c = VexumiColors.of(ctx);
+                            return Row(
+                              children: [
+                                Text(s.textColor,
+                                    style: const TextStyle(fontSize: 12)),
+                                const Spacer(),
+                                for (final argb in const [
+                                  0xFFFFFFFF,
+                                  0xFF00C2FF,
+                                  0xFFFACC15,
+                                  0xFFEF4444,
+                                  0xFF10B981,
+                                ])
+                                  GestureDetector(
+                                    onTap: () => notifier.updateClip(clip
+                                        .copyWith(
+                                            textData: clip.textData!
+                                                .copyWith(colorArgb: argb))),
+                                    child: Container(
+                                      width: 22,
+                                      height: 22,
+                                      margin: const EdgeInsets.only(left: 6),
+                                      decoration: BoxDecoration(
+                                        color: Color(argb),
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color:
+                                              clip.textData!.colorArgb == argb
+                                                  ? c.primary
+                                                  : c.border,
+                                          width: 2,
+                                        ),
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ),
-                          ],
+                              ],
+                            );
+                          },
                         ),
                         const SizedBox(height: 8),
                         SegmentedButton<TextAlignOption>(
@@ -805,40 +770,43 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = VexumiColors.of(context);
-    return Padding(
-      padding: const EdgeInsets.only(top: 5, bottom: 4),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
+    return Semantics(
+      container: true,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 5, bottom: 4),
+        child: Column(
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
                   ),
                 ),
-              ),
-              if (onReset != null)
-                InkWell(
-                  borderRadius: BorderRadius.circular(6),
-                  hoverColor: c.hoverOverlay,
-                  highlightColor: c.pressedOverlay,
-                  onTap: onReset,
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: Icon(FluentIcons.arrow_reset_20_regular,
-                        size: 15, color: c.textMuted),
+                if (onReset != null)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    hoverColor: c.hoverOverlay,
+                    highlightColor: c.pressedOverlay,
+                    onTap: onReset,
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(FluentIcons.arrow_reset_20_regular,
+                          size: 15, color: c.textMuted),
+                    ),
                   ),
-                ),
-            ],
-          ),
-          Divider(height: 8, thickness: 1, color: c.borderSubtle),
-        ],
+              ],
+            ),
+            Divider(height: 8, thickness: 1, color: c.borderSubtle),
+          ],
+        ),
       ),
     );
   }
@@ -1156,6 +1124,84 @@ class _KeyframedSliderRow extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _ThemedInspectorSurface extends StatelessWidget {
+  const _ThemedInspectorSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: VexumiColors.of(context).surface,
+      animationDuration: Duration.zero,
+      child: child,
+    );
+  }
+}
+
+class _InspectorHeader extends StatelessWidget {
+  const _InspectorHeader({required this.title});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VexumiColors.of(context);
+    return Container(
+      height: 40,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      alignment: Alignment.centerLeft,
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: c.borderSubtle)),
+      ),
+      child: Row(
+        children: [
+          Icon(FluentIcons.options_20_regular,
+              size: 16, color: c.textSecondary),
+          const SizedBox(width: 8),
+          Text(
+            title,
+            style: TextStyle(
+              fontWeight: FontWeight.w600,
+              fontSize: 13.5,
+              color: c.textPrimary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InspectorEmptyState extends StatelessWidget {
+  const _InspectorEmptyState({required this.hint});
+
+  final String hint;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = VexumiColors.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(FluentIcons.options_24_regular,
+                size: 32, color: c.textMuted),
+            const SizedBox(height: 10),
+            Text(
+              hint,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: c.textMuted, fontSize: 12.5),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

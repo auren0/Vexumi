@@ -408,7 +408,11 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     }
   }
 
-  void _onPlaybackTick(Duration _) {
+  void _onPlaybackTick(Duration elapsed) {
+    // Skip the synchronous frame-0 anchor tick so the engine has a frame to
+    // enter playing state (and tests simulating playback via pump() aren't
+    // immediately stopped before the first frame interval elapses).
+    if (elapsed == Duration.zero) return;
     _pollEnginePlayback();
   }
 

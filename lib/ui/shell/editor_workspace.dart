@@ -291,7 +291,6 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
       ),
     ));
     final s = AppStrings(layout.language);
-    final c = VexumiColors.of(context);
 
     ref.listen<String?>(
       projectProvider.select((state) => state.errorBanner),
@@ -310,16 +309,16 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
       autofocus: true,
       onKeyEvent: _handleKeyEvent,
       child: Scaffold(
-        backgroundColor: c.background,
-        body: SafeArea(
-          child: LayoutBuilder(
+        body: _InstantDefaultTextStyle(
+          child: SafeArea(
+            child: LayoutBuilder(
             builder: (ctx, constraints) {
               if (isFullscreen) {
                 return const VideoPreviewPane();
               }
               final isCompact = constraints.maxWidth < 900;
               return isCompact
-                  ? _buildMobileTouchLayout(constraints, s, c)
+                  ? _buildMobileTouchLayout(constraints, s)
                   : _buildDesktopLayout(
                       constraints,
                       leftPanelWidth: layout.leftPanelWidth,
@@ -329,6 +328,7 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
                     );
             },
           ),
+        ),
         ),
       ),
     );
@@ -413,7 +413,7 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
 
     return Column(
       children: [
-        const RepaintBoundary(child: TopToolbar(isCompact: false)),
+        const TopToolbar(isCompact: false),
         Expanded(
           child: Row(
             children: [
@@ -504,7 +504,8 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
   }
 
   Widget _buildMobileTouchLayout(
-      BoxConstraints constraints, AppStrings s, VexumiPalette c) {
+      BoxConstraints constraints, AppStrings s) {
+    final c = VexumiColors.of(context);
     final aiOff = ref.watch(settingsProvider.select((v) => v.aiDisabled));
     // The AI tab (3) is gone while AI is off.
     final bottomIndex = aiOff && _mobileBottomIndex == 3
@@ -557,6 +558,19 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
         ),
       ],
     );
+  }
+}
+
+class _InstantDefaultTextStyle extends StatelessWidget {
+  const _InstantDefaultTextStyle({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodyMedium;
+    if (style == null) return child;
+    return DefaultTextStyle(style: style, child: child);
   }
 }
 

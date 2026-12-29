@@ -103,6 +103,7 @@ class TopToolbar extends ConsumerWidget {
 
     return Material(
       color: c.surface,
+      animationDuration: Duration.zero,
       child: Container(
         height: 48,
         padding: const EdgeInsets.symmetric(horizontal: 10),

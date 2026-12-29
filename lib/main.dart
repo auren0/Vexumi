@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:ui' show AppExitResponse;
+import 'dart:ui' as ui show Image;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -40,9 +42,9 @@ class VexumiApp extends ConsumerWidget {
         themeMode: appVisual.themeMode,
         fontFamily: appVisual.fontFamily,
       ),
-      // Avoid ~40 full-tree AnimatedTheme rebuilds per switch; Material
-      // surfaces, text styles, buttons and AnimatedContainers still perform the
-      // 200 ms (kThemeChangeDuration) color transition natively.
+      // Switch ThemeData in one build and cross-fade the previous GPU frame
+      // over kThemeAnimationDuration (200 ms) inside _ThemeTransitionHost so
+      // the visual transition stays identical without ~40 full-tree rebuilds.
       themeAnimationDuration: Duration.zero,
       locale: Locale(appVisual.language == AppLanguage.ru ? 'ru' : 'en'),
       supportedLocales: const [Locale('ru'), Locale('en')],
@@ -51,7 +53,126 @@ class VexumiApp extends ConsumerWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
+      builder: (context, child) => _ThemeTransitionHost(
+        themeMode: appVisual.themeMode,
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: const AppRootShell(),
+    );
+  }
+}
+
+/// Smoothly cross-fades between themes over [kThemeAnimationDuration] (200 ms)
+/// using a GPU-side snapshot of the previous frame, avoiding ~40 full-tree
+/// widget rebuilds per theme switch while preserving identical visuals and
+/// uninterrupted input/accessibility.
+class _ThemeTransitionHost extends StatefulWidget {
+  const _ThemeTransitionHost({
+    required this.themeMode,
+    required this.child,
+  });
+
+  final AppThemeMode themeMode;
+  final Widget child;
+
+  @override
+  State<_ThemeTransitionHost> createState() => _ThemeTransitionHostState();
+}
+
+class _ThemeTransitionHostState extends State<_ThemeTransitionHost>
+    with SingleTickerProviderStateMixin {
+  final GlobalKey _boundaryKey = GlobalKey();
+  late final AnimationController _controller;
+  late final Animation<double> _fadeOut;
+  ui.Image? _snapshot;
+  Size? _snapshotSize;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: kThemeAnimationDuration,
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed && mounted) {
+          setState(_clearSnapshot);
+        }
+      });
+    _fadeOut = Tween<double>(begin: 1.0, end: 0.0).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeOut),
+    );
+  }
+
+  void _clearSnapshot() {
+    _snapshot?.dispose();
+    _snapshot = null;
+    _snapshotSize = null;
+  }
+
+  @override
+  void didUpdateWidget(covariant _ThemeTransitionHost oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.themeMode != widget.themeMode) {
+      final ro = _boundaryKey.currentContext?.findRenderObject();
+      if (ro is RenderRepaintBoundary &&
+          ro.attached &&
+          ro.hasSize &&
+          ro.size.width > 0 &&
+          ro.size.height > 0 &&
+          !ro.debugNeedsPaint) {
+        try {
+          final dpr = MediaQuery.devicePixelRatioOf(context);
+          final captured = ro.toImageSync(pixelRatio: dpr);
+          _clearSnapshot();
+          _snapshot = captured;
+          _snapshotSize = ro.size;
+          _controller.forward(from: 0.0);
+        } catch (_) {
+          _clearSnapshot();
+        }
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _clearSnapshot();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentSize = MediaQuery.sizeOf(context);
+    if (_snapshot != null &&
+        _snapshotSize != null &&
+        currentSize != _snapshotSize) {
+      _controller.stop();
+      _clearSnapshot();
+    }
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        RepaintBoundary(
+          key: _boundaryKey,
+          child: widget.child,
+        ),
+        if (_snapshot != null)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: ExcludeSemantics(
+                child: FadeTransition(
+                  opacity: _fadeOut,
+                  child: RawImage(
+                    image: _snapshot,
+                    fit: BoxFit.fill,
+                    filterQuality: FilterQuality.none,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

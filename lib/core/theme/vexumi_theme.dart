@@ -616,6 +616,7 @@ ThemeData _createVexumiTheme({
         focusColor: p.focusOverlay,
         highlightColor: p.pressedOverlay,
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.selected)) {
@@ -644,6 +645,7 @@ ThemeData _createVexumiTheme({
           borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
         ),
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.pressed)) {
@@ -667,6 +669,7 @@ ThemeData _createVexumiTheme({
           borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
         ),
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.pressed)) return p.pressedOverlay;
@@ -682,6 +685,7 @@ ThemeData _createVexumiTheme({
         disabledForegroundColor: p.disabledForeground,
         textStyle: ts(size: 13, weight: FontWeight.w500),
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.pressed)) return p.pressedOverlay;
@@ -693,6 +697,7 @@ ThemeData _createVexumiTheme({
     ),
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
+        animationDuration: Duration.zero,
         textStyle: WidgetStatePropertyAll(
           ts(size: 12.5, weight: FontWeight.w600),
         ),
@@ -813,6 +818,7 @@ ThemeData _createVexumiTheme({
     ),
     menuButtonTheme: MenuButtonThemeData(
       style: ButtonStyle(
+        animationDuration: Duration.zero,
         textStyle: WidgetStatePropertyAll(ts(size: 13)),
         foregroundColor: WidgetStatePropertyAll(p.textPrimary),
         overlayColor: WidgetStateProperty.resolveWith((states) {

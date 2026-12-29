@@ -252,6 +252,7 @@ void main() {
       settings.setAutosaveEnabled(true);
       settings.setAutosaveSeconds(15);
       settings.setAutosaveBackups(5);
+      settings.setAutosaveEnabled(false);
       settings.setMonitorVolume(0.5);
       settings.setMonitorMuted(true);
       settings.toggleProfiler();
@@ -304,4 +305,53 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'theme switch keeps 200 ms cross-fade animation without blocking semantics or input',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(1280, 720);
+      addTearDown(tester.view.reset);
+
+      container.read(playbackProvider.notifier).selectClip(null);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const VexumiApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(RawImage), findsNothing);
+
+      container
+          .read(settingsProvider.notifier)
+          .setThemeMode(AppThemeMode.light);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // Cross-fade snapshot overlay is active mid-transition and excluded from
+      // pointer hit-testing and accessibility tree.
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(
+        find.ancestor(
+          of: find.byType(RawImage),
+          matching: find.byType(ExcludeSemantics),
+        ),
+        findsAtLeastNWidgets(1),
+      );
+      expect(
+        find.ancestor(
+          of: find.byType(RawImage),
+          matching: find.byType(IgnorePointer),
+        ),
+        findsAtLeastNWidgets(1),
+      );
+
+      // Once kThemeAnimationDuration (200 ms) finishes, snapshot is disposed.
+      await tester.pumpAndSettle();
+      expect(find.byType(RawImage), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

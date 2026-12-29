@@ -47,7 +47,8 @@ class SettingsDialog extends ConsumerWidget {
                 ),
               ),
               Material(
-                          color: c.surface,
+                color: c.surface,
+                animationDuration: Duration.zero,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(VexumiSpacing.radiusLg),
                   side: BorderSide(color: c.border),
@@ -144,37 +145,53 @@ class _SettingsViewState extends State<SettingsView> {
 
   @override
   Widget build(BuildContext context) {
-    final c = VexumiColors.of(context);
     final hasHeader = !widget.isEmbeddedInDialog;
     final sectionCount =
         _allSectionsReady ? SettingsView._sections.length : 1;
     final totalItems = sectionCount + (hasHeader ? 1 : 0);
 
-    return Material(
-      color: widget.isEmbeddedInDialog ? c.surface : c.background,
-      child: ListView.builder(
-        scrollCacheExtent:
-            ScrollCacheExtent.pixels(widget.isEmbeddedInDialog ? 60.0 : 250.0),
-        padding: EdgeInsets.symmetric(
-          horizontal: widget.isEmbeddedInDialog ? 24 : 32,
-          vertical: widget.isEmbeddedInDialog ? 20 : 28,
-        ),
-        itemCount: totalItems,
-        itemBuilder: (context, index) {
-          if (hasHeader && index == 0) {
-            return const _SettingsPageHeader();
-          }
-          final sectionIndex = hasHeader ? index - 1 : index;
-          final child = SettingsView._sections[sectionIndex];
-          if (sectionIndex == SettingsView._sections.length - 1) {
-            return child;
-          }
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 18),
-            child: child,
-          );
-        },
+    final list = ListView.builder(
+      scrollCacheExtent:
+          ScrollCacheExtent.pixels(widget.isEmbeddedInDialog ? 0.0 : 250.0),
+      padding: EdgeInsets.symmetric(
+        horizontal: widget.isEmbeddedInDialog ? 24 : 32,
+        vertical: widget.isEmbeddedInDialog ? 20 : 28,
       ),
+      itemCount: totalItems,
+      itemBuilder: (context, index) {
+        if (hasHeader && index == 0) {
+          return const _SettingsPageHeader();
+        }
+        final sectionIndex = hasHeader ? index - 1 : index;
+        final child = SettingsView._sections[sectionIndex];
+        if (sectionIndex == SettingsView._sections.length - 1) {
+          return child;
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 18),
+          child: child,
+        );
+      },
+    );
+
+    if (widget.isEmbeddedInDialog) {
+      return list;
+    }
+    return _ThemedSettingsPageSurface(child: list);
+  }
+}
+
+class _ThemedSettingsPageSurface extends StatelessWidget {
+  const _ThemedSettingsPageSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: VexumiColors.of(context).background,
+      animationDuration: Duration.zero,
+      child: child,
     );
   }
 }
@@ -220,7 +237,6 @@ class _AppearanceSettingsSection extends ConsumerWidget {
     ));
     final notifier = ref.read(settingsProvider.notifier);
     final s = AppStrings(appearance.language);
-    final c = VexumiColors.of(context);
 
     final themeSpecs =
         <(AppThemeMode, String, String, IconData, VexumiPalette)>[
@@ -288,12 +304,14 @@ class _AppearanceSettingsSection extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            s.themeTitle,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: c.textSecondary,
+          Builder(
+            builder: (ctx) => Text(
+              s.themeTitle,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: VexumiColors.of(ctx).textSecondary,
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -348,7 +366,6 @@ class _TypographySettingsSection extends ConsumerWidget {
     ));
     final notifier = ref.read(settingsProvider.notifier);
     final s = AppStrings(typo.language);
-    final c = VexumiColors.of(context);
 
     return _SettingsSectionCard(
       icon: FluentIcons.text_font_20_regular,
@@ -356,12 +373,14 @@ class _TypographySettingsSection extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            s.fontFamilySetting,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: c.textSecondary,
+          Builder(
+            builder: (ctx) => Text(
+              s.fontFamilySetting,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: VexumiColors.of(ctx).textSecondary,
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -644,6 +663,7 @@ class _SettingsSectionCard extends StatelessWidget {
     final c = VexumiColors.of(context);
     return Material(
       color: c.surface,
+      animationDuration: Duration.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusMd),
         side: BorderSide(color: c.border),
@@ -707,6 +727,7 @@ class _ThemeOptionCard extends StatelessWidget {
     final c = VexumiColors.of(context);
     return Material(
       color: selected ? c.primaryMuted : c.surfaceElevated,
+      animationDuration: Duration.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusMd),
         side: BorderSide(
@@ -728,57 +749,11 @@ class _ThemeOptionCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Theme miniature preview (fixed colors, isolated from theme animation)
-              RepaintBoundary(
-                child: Container(
-                  height: 46,
-                  padding: const EdgeInsets.all(6),
-                  decoration: BoxDecoration(
-                    color: previewBg,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: previewText.withValues(alpha: 0.16),
-                      width: 1,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 24,
-                        decoration: BoxDecoration(
-                          color: previewSurface,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              height: 6,
-                              width: 48,
-                              decoration: BoxDecoration(
-                                color: previewAccent,
-                                borderRadius: BorderRadius.circular(3),
-                              ),
-                            ),
-                            const SizedBox(height: 5),
-                            Container(
-                              height: 5,
-                              width: 68,
-                              decoration: BoxDecoration(
-                                color: previewText.withValues(alpha: 0.5),
-                                borderRadius: BorderRadius.circular(3),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+              _ThemePreviewSwatch(
+                previewBg: previewBg,
+                previewSurface: previewSurface,
+                previewAccent: previewAccent,
+                previewText: previewText,
               ),
               const SizedBox(height: 10),
               Row(
@@ -820,6 +795,75 @@ class _ThemeOptionCard extends StatelessWidget {
   }
 }
 
+class _ThemePreviewSwatch extends StatelessWidget {
+  const _ThemePreviewSwatch({
+    required this.previewBg,
+    required this.previewSurface,
+    required this.previewAccent,
+    required this.previewText,
+  });
+
+  final Color previewBg;
+  final Color previewSurface;
+  final Color previewAccent;
+  final Color previewText;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: Container(
+        height: 46,
+        padding: const EdgeInsets.all(6),
+        decoration: BoxDecoration(
+          color: previewBg,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: previewText.withValues(alpha: 0.16),
+            width: 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 24,
+              decoration: BoxDecoration(
+                color: previewSurface,
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    height: 6,
+                    width: 48,
+                    decoration: BoxDecoration(
+                      color: previewAccent,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Container(
+                    height: 5,
+                    width: 68,
+                    decoration: BoxDecoration(
+                      color: previewText.withValues(alpha: 0.5),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _FontOptionTile extends StatelessWidget {
   const _FontOptionTile({
     required this.font,
@@ -842,6 +886,7 @@ class _FontOptionTile extends StatelessWidget {
     final c = VexumiColors.of(context);
     return Material(
       color: selected ? c.primaryMuted : c.surfaceElevated,
+      animationDuration: Duration.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
         side: BorderSide(

@@ -170,11 +170,8 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
     ));
     final s = AppStrings(previewSettings.language);
     final selectedClip = project.clipById(playbackUi.selectedClipId);
-    final c = VexumiColors.of(context);
 
-    return AnimatedContainer(
-      duration: kThemeChangeDuration,
-      color: c.background,
+    return _ThemedPreviewBackground(
       child: Column(
         children: [
           Expanded(
@@ -213,16 +210,7 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                                     ),
                                   ),
                                 ),
-                                Container(
-                                  decoration: BoxDecoration(
-                                    color: Colors.black,
-                                    borderRadius: BorderRadius.circular(6),
-                                    border: Border.all(
-                                      color: c.border,
-                                      width: 1,
-                                    ),
-                                  ),
-                                  clipBehavior: Clip.antiAlias,
+                                _ThemedPreviewFrame(
                                   child: Stack(
                                     fit: StackFit.expand,
                                     children: [
@@ -242,9 +230,12 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                                         Center(
                                           key: const ValueKey('snap-guide-x'),
                                           child: IgnorePointer(
-                                            child: Container(
-                                              width: 1,
-                                              color: c.primary,
+                                            child: Builder(
+                                              builder: (ctx) => Container(
+                                                width: 1,
+                                                color: VexumiColors.of(ctx)
+                                                    .primary,
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -252,9 +243,12 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                                         Center(
                                           key: const ValueKey('snap-guide-y'),
                                           child: IgnorePointer(
-                                            child: Container(
-                                              height: 1,
-                                              color: c.primary,
+                                            child: Builder(
+                                              builder: (ctx) => Container(
+                                                height: 1,
+                                                color: VexumiColors.of(ctx)
+                                                    .primary,
+                                              ),
                                             ),
                                           ),
                                         ),
@@ -296,6 +290,42 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ThemedPreviewBackground extends StatelessWidget {
+  const _ThemedPreviewBackground({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: VexumiColors.of(context).background,
+      child: child,
+    );
+  }
+}
+
+class _ThemedPreviewFrame extends StatelessWidget {
+  const _ThemedPreviewFrame({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.black,
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(
+          color: VexumiColors.of(context).border,
+          width: 1,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: child,
     );
   }
 }
@@ -432,6 +462,7 @@ class _TransportBar extends StatelessWidget {
     final fontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
     return Material(
       color: c.surface,
+      animationDuration: Duration.zero,
       child: Container(
         height: 44,
         padding: const EdgeInsets.symmetric(horizontal: 10),
