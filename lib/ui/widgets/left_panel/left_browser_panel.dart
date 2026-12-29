@@ -72,7 +72,7 @@ class _LeftBrowserPanelState extends ConsumerState<LeftBrowserPanel> {
 
   @override
   Widget build(BuildContext context) {
-    final lang = ref.watch(settingsProvider).language;
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
     final s = AppStrings(lang);
     final projState = ref.watch(projectProvider.select(
         ref.read(projectProvider.notifier).settledState));

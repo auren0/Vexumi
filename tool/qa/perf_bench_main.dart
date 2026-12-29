@@ -453,6 +453,7 @@ class _FrameStats {
     required this.totalP95Ms,
     required this.totalMaxMs,
     required this.over16_7MsCount,
+    required this.slowestFrames,
   });
 
   final int frames;
@@ -466,6 +467,7 @@ class _FrameStats {
   final double totalP95Ms;
   final double totalMaxMs;
   final int over16_7MsCount;
+  final List<String> slowestFrames;
 
   Map<String, Object?> toJson() => {
         'frames': frames,
@@ -479,6 +481,7 @@ class _FrameStats {
         'buildPlusRasterP95Ms': _r(totalP95Ms),
         'buildPlusRasterMaxMs': _r(totalMaxMs),
         'framesOver16_7Ms': over16_7MsCount,
+        'slowest5': slowestFrames,
       };
 
   static double _r(double v) => double.parse(v.toStringAsFixed(2));
@@ -505,6 +508,12 @@ class _FrameTimingCollector {
       _active = false;
       SchedulerBinding.instance.removeTimingsCallback(_onTimings);
     }
+    final indexed = List<int>.generate(_totalMs.length, (i) => i)
+      ..sort((a, b) => _totalMs[b].compareTo(_totalMs[a]));
+    final slowest = [
+      for (final i in indexed.take(5))
+        '#$i: b=${_buildMs[i].toStringAsFixed(1)} r=${_rasterMs[i].toStringAsFixed(1)} sum=${_totalMs[i].toStringAsFixed(1)}',
+    ];
     return _FrameStats(
       frames: _buildMs.length,
       buildP50Ms: _percentile(_buildMs, 0.50),
@@ -517,6 +526,7 @@ class _FrameTimingCollector {
       totalP95Ms: _percentile(_totalMs, 0.95),
       totalMaxMs: _max(_totalMs),
       over16_7MsCount: _over16_7,
+      slowestFrames: slowest,
     );
   }
 

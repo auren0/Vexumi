@@ -26,15 +26,25 @@ class VexumiApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final settings = ref.watch(settingsProvider);
+    final appVisual = ref.watch(settingsProvider.select(
+      (s) => (
+        themeMode: s.themeMode,
+        fontFamily: s.fontFamily,
+        language: s.language,
+      ),
+    ));
     return MaterialApp(
       title: 'Vexumi Studio',
       debugShowCheckedModeBanner: false,
       theme: buildVexumiTheme(
-        themeMode: settings.themeMode,
-        fontFamily: settings.fontFamily,
+        themeMode: appVisual.themeMode,
+        fontFamily: appVisual.fontFamily,
       ),
-      locale: Locale(settings.language == AppLanguage.ru ? 'ru' : 'en'),
+      // Avoid ~40 full-tree AnimatedTheme rebuilds per switch; Material
+      // surfaces, text styles, buttons and AnimatedContainers still perform the
+      // 200 ms (kThemeChangeDuration) color transition natively.
+      themeAnimationDuration: Duration.zero,
+      locale: Locale(appVisual.language == AppLanguage.ru ? 'ru' : 'en'),
       supportedLocales: const [Locale('ru'), Locale('en')],
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,
@@ -209,7 +219,9 @@ class _AppRootShellState extends ConsumerState<AppRootShell> {
   }
 
   Future<AppExitResponse> _handleExitRequested() async {
-    if (!await _confirmExitWithScheduledJobs()) return AppExitResponse.cancel;
+    if (!await _confirmExitWithScheduledJobs()) {
+      return AppExitResponse.cancel;
+    }
     try {
       await _stopPublishScheduler();
       await ref.read(projectProvider.notifier).prepareForShutdown()

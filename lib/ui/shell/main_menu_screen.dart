@@ -530,8 +530,8 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
   @override
   Widget build(BuildContext context) {
     final projState = ref.watch(projectProvider);
-    final settings = ref.watch(settingsProvider);
-    final s = AppStrings(settings.language);
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
+    final s = AppStrings(lang);
     final c = VexumiColors.of(context);
 
     return Scaffold(

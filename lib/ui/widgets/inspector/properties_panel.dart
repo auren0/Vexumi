@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/l10n/app_localizations.dart';
@@ -48,7 +49,7 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
 
   @override
   Widget build(BuildContext context) {
-    final lang = ref.watch(settingsProvider).language;
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
     final s = AppStrings(lang);
     final selectedId =
         ref.watch(playbackProvider.select((st) => st.selectedClipId));
@@ -112,27 +113,29 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                       ),
                     ),
                   )
-                : ListView(
-                    padding: const EdgeInsets.all(12),
-                    children: [
-                      _SectionHeader(title: clip.name),
-                      if (clip.kind == ClipKind.text &&
-                          clip.textData != null) ...[
-                        const SizedBox(height: 10),
-                        _SectionHeader(title: s.textProperties),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: _textCtrl,
-                          maxLines: 2,
-                          decoration: InputDecoration(
-                            labelText: s.textContent,
-                            border: const OutlineInputBorder(),
-                            isDense: true,
-                          ),
-                          onChanged: (txt) {
-                            notifier.updateClip(
-                              clip.copyWith(
-                                name: txt.isEmpty ? 'Text' : txt,
+                : Builder(
+                    builder: (context) {
+                      final sections = <WidgetBuilder>[
+                        (_) => _SectionHeader(title: clip.name),
+                        if (clip.kind == ClipKind.text && clip.textData != null)
+                          (_) => Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const SizedBox(height: 10),
+                                  _SectionHeader(title: s.textProperties),
+                                  const SizedBox(height: 6),
+                                  TextField(
+                                    controller: _textCtrl,
+                                    maxLines: 2,
+                                    decoration: InputDecoration(
+                                      labelText: s.textContent,
+                                      border: const OutlineInputBorder(),
+                                      isDense: true,
+                                    ),
+                                    onChanged: (txt) {
+                                      notifier.updateClip(
+                                        clip.copyWith(
+                                          name: txt.isEmpty ? 'Text' : txt,
                                 textData: clip.textData!.copyWith(content: txt),
                               ),
                             );
@@ -347,10 +350,11 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                             }
                           },
                         ),
-                      ],
-                      if (clip.kind == ClipKind.video ||
-                          clip.kind == ClipKind.audio)
-                        _SliderRow(
+                                ],
+                              ),
+                        if (clip.kind == ClipKind.video ||
+                            clip.kind == ClipKind.audio)
+                          (_) => _SliderRow(
                           label: s.speed,
                           value: clip.speed,
                           min: 0.25,
@@ -376,339 +380,97 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                             _sliderStartSnapshot = null;
                           },
                         ),
-                      if (clip.kind != ClipKind.audio) ...[
-                        const SizedBox(height: 10),
-                        _SectionHeader(
-                          title: s.transform,
-                          onReset: () => notifier.updateClip(
-                            clip.copyWith(transform: const ClipTransform()),
-                            description: 'Reset transform',
-                          ),
-                        ),
-                        ValueListenableBuilder<int>(
-                          valueListenable:
-                              ref.read(playbackProvider.notifier).playheadUs,
-                          builder: (ctx, playheadUs, _) {
-                            final localUs = notifier.clipLocalOffsetAtPlayheadUs(
-                              clip,
-                              atTimelineUs: playheadUs,
-                            );
-                            final evalTr = clip.transform.evaluateAt(localUs);
-                            final tolUs = notifier.keyframeMatchToleranceUs;
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                _KeyframedSliderRow(
-                                  label: s.positionX,
-                                  param: TransformParam.posX,
-                                  track: clip.transform.posXTrack,
-                                  localOffsetUs: localUs,
-                                  toleranceUs: tolUs,
-                                  value: evalTr.posX.clamp(-1.0, 1.0),
-                                  min: -1.0,
-                                  max: 1.0,
-                                  valueText: evalTr.posX.toStringAsFixed(2),
-                                  isRu: s.isRu,
-                                  onStart: () => _sliderStartSnapshot = clip,
-                                  onChange: (v) =>
-                                      notifier.previewClipTransient(
-                                    notifier.applyTransformValueAtPlayhead(
-                                      clip,
-                                      TransformParam.posX,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onEnd: (v) => _commitSlider(
-                                    notifier,
-                                    (base) =>
-                                        notifier.applyTransformValueAtPlayhead(
-                                      base,
-                                      TransformParam.posX,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onToggleAnimation: () =>
-                                      notifier.toggleParamAnimationEnabled(
-                                    clip.id,
-                                    TransformParam.posX,
-                                  ),
-                                  onToggleKeyframe: () =>
-                                      notifier.toggleKeyframeAtPlayhead(
-                                    clip.id,
-                                    TransformParam.posX,
-                                  ),
-                                  onPrevKeyframe: () =>
-                                      notifier.seekToPreviousKeyframe(
-                                    clip.id,
-                                    param: TransformParam.posX,
-                                  ),
-                                  onNextKeyframe: () =>
-                                      notifier.seekToNextKeyframe(
-                                    clip.id,
-                                    param: TransformParam.posX,
-                                  ),
-                                  onSelectInterpolation: (interp) =>
-                                      notifier.setKeyframeInterpolation(
-                                    clip.id,
-                                    TransformParam.posX,
-                                    interp,
-                                    offsetUs: localUs,
+                        if (clip.kind != ClipKind.audio) ...[
+                          (_) => Padding(
+                                padding: const EdgeInsets.only(top: 10),
+                                child: _SectionHeader(
+                                  title: s.transform,
+                                  onReset: () => notifier.updateClip(
+                                    clip.copyWith(
+                                        transform: const ClipTransform()),
+                                    description: 'Reset transform',
                                   ),
                                 ),
-                                _KeyframedSliderRow(
-                                  label: s.positionY,
-                                  param: TransformParam.posY,
-                                  track: clip.transform.posYTrack,
-                                  localOffsetUs: localUs,
-                                  toleranceUs: tolUs,
-                                  value: evalTr.posY.clamp(-1.0, 1.0),
-                                  min: -1.0,
-                                  max: 1.0,
-                                  valueText: evalTr.posY.toStringAsFixed(2),
-                                  isRu: s.isRu,
-                                  onStart: () => _sliderStartSnapshot = clip,
-                                  onChange: (v) =>
-                                      notifier.previewClipTransient(
-                                    notifier.applyTransformValueAtPlayhead(
-                                      clip,
-                                      TransformParam.posY,
-                                      v,
-                                      atLocalOffsetUs: localUs,
+                              ),
+                          (_) => _buildKeyframedParamItem(
+                                clip: clip,
+                                notifier: notifier,
+                                label: s.positionX,
+                                param: TransformParam.posX,
+                                track: clip.transform.posXTrack,
+                                min: -1.0,
+                                max: 1.0,
+                                readValue: (tr) => tr.posX.clamp(-1.0, 1.0),
+                                formatValue: (tr) => tr.posX.toStringAsFixed(2),
+                                isRu: s.isRu,
+                              ),
+                          (_) => _buildKeyframedParamItem(
+                                clip: clip,
+                                notifier: notifier,
+                                label: s.positionY,
+                                param: TransformParam.posY,
+                                track: clip.transform.posYTrack,
+                                min: -1.0,
+                                max: 1.0,
+                                readValue: (tr) => tr.posY.clamp(-1.0, 1.0),
+                                formatValue: (tr) => tr.posY.toStringAsFixed(2),
+                                isRu: s.isRu,
+                              ),
+                          (_) => _buildKeyframedParamItem(
+                                clip: clip,
+                                notifier: notifier,
+                                label: s.scale,
+                                param: TransformParam.scale,
+                                track: clip.transform.scaleXTrack,
+                                min: 0.1,
+                                max: 3.0,
+                                readValue: (tr) => tr.scaleX.clamp(0.1, 3.0),
+                                formatValue: (tr) =>
+                                    '${(tr.scaleX * 100).round()}%',
+                                isRu: s.isRu,
+                              ),
+                          (_) => _buildKeyframedParamItem(
+                                clip: clip,
+                                notifier: notifier,
+                                label: s.rotation,
+                                param: TransformParam.rotationDeg,
+                                track: clip.transform.rotationTrack,
+                                min: -180.0,
+                                max: 180.0,
+                                readValue: (tr) =>
+                                    tr.rotationDeg.clamp(-180.0, 180.0),
+                                formatValue: (tr) =>
+                                    '${tr.rotationDeg.round()}°',
+                                isRu: s.isRu,
+                              ),
+                          (_) => _SectionHeader(title: s.opacity),
+                          (_) => _buildKeyframedParamItem(
+                                clip: clip,
+                                notifier: notifier,
+                                label: s.opacity,
+                                param: TransformParam.opacity,
+                                track: clip.transform.opacityTrack,
+                                min: 0.0,
+                                max: 1.0,
+                                readValue: (tr) => tr.opacity.clamp(0.0, 1.0),
+                                formatValue: (tr) =>
+                                    '${(tr.opacity * 100).round()}%',
+                                isRu: s.isRu,
+                              ),
+                        ],
+                        if (clip.kind != ClipKind.audio)
+                          (_) => Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const SizedBox(height: 10),
+                                  _SectionHeader(
+                                    title: s.colorAndEffects,
+                                    onReset: () => notifier.updateClip(
+                                      clip.copyWith(
+                                          effects: const ClipEffects()),
+                                      description: 'Reset effects',
                                     ),
                                   ),
-                                  onEnd: (v) => _commitSlider(
-                                    notifier,
-                                    (base) =>
-                                        notifier.applyTransformValueAtPlayhead(
-                                      base,
-                                      TransformParam.posY,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onToggleAnimation: () =>
-                                      notifier.toggleParamAnimationEnabled(
-                                    clip.id,
-                                    TransformParam.posY,
-                                  ),
-                                  onToggleKeyframe: () =>
-                                      notifier.toggleKeyframeAtPlayhead(
-                                    clip.id,
-                                    TransformParam.posY,
-                                  ),
-                                  onPrevKeyframe: () =>
-                                      notifier.seekToPreviousKeyframe(
-                                    clip.id,
-                                    param: TransformParam.posY,
-                                  ),
-                                  onNextKeyframe: () =>
-                                      notifier.seekToNextKeyframe(
-                                    clip.id,
-                                    param: TransformParam.posY,
-                                  ),
-                                  onSelectInterpolation: (interp) =>
-                                      notifier.setKeyframeInterpolation(
-                                    clip.id,
-                                    TransformParam.posY,
-                                    interp,
-                                    offsetUs: localUs,
-                                  ),
-                                ),
-                                _KeyframedSliderRow(
-                                  label: s.scale,
-                                  param: TransformParam.scale,
-                                  track: clip.transform.scaleXTrack,
-                                  localOffsetUs: localUs,
-                                  toleranceUs: tolUs,
-                                  value: evalTr.scaleX.clamp(0.1, 3.0),
-                                  min: 0.1,
-                                  max: 3.0,
-                                  valueText:
-                                      '${(evalTr.scaleX * 100).round()}%',
-                                  isRu: s.isRu,
-                                  onStart: () => _sliderStartSnapshot = clip,
-                                  onChange: (v) =>
-                                      notifier.previewClipTransient(
-                                    notifier.applyTransformValueAtPlayhead(
-                                      clip,
-                                      TransformParam.scale,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onEnd: (v) => _commitSlider(
-                                    notifier,
-                                    (base) =>
-                                        notifier.applyTransformValueAtPlayhead(
-                                      base,
-                                      TransformParam.scale,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onToggleAnimation: () =>
-                                      notifier.toggleParamAnimationEnabled(
-                                    clip.id,
-                                    TransformParam.scale,
-                                  ),
-                                  onToggleKeyframe: () =>
-                                      notifier.toggleKeyframeAtPlayhead(
-                                    clip.id,
-                                    TransformParam.scale,
-                                  ),
-                                  onPrevKeyframe: () =>
-                                      notifier.seekToPreviousKeyframe(
-                                    clip.id,
-                                    param: TransformParam.scale,
-                                  ),
-                                  onNextKeyframe: () =>
-                                      notifier.seekToNextKeyframe(
-                                    clip.id,
-                                    param: TransformParam.scale,
-                                  ),
-                                  onSelectInterpolation: (interp) =>
-                                      notifier.setKeyframeInterpolation(
-                                    clip.id,
-                                    TransformParam.scale,
-                                    interp,
-                                    offsetUs: localUs,
-                                  ),
-                                ),
-                                _KeyframedSliderRow(
-                                  label: s.rotation,
-                                  param: TransformParam.rotationDeg,
-                                  track: clip.transform.rotationTrack,
-                                  localOffsetUs: localUs,
-                                  toleranceUs: tolUs,
-                                  value:
-                                      evalTr.rotationDeg.clamp(-180.0, 180.0),
-                                  min: -180.0,
-                                  max: 180.0,
-                                  valueText: '${evalTr.rotationDeg.round()}°',
-                                  isRu: s.isRu,
-                                  onStart: () => _sliderStartSnapshot = clip,
-                                  onChange: (v) =>
-                                      notifier.previewClipTransient(
-                                    notifier.applyTransformValueAtPlayhead(
-                                      clip,
-                                      TransformParam.rotationDeg,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onEnd: (v) => _commitSlider(
-                                    notifier,
-                                    (base) =>
-                                        notifier.applyTransformValueAtPlayhead(
-                                      base,
-                                      TransformParam.rotationDeg,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onToggleAnimation: () =>
-                                      notifier.toggleParamAnimationEnabled(
-                                    clip.id,
-                                    TransformParam.rotationDeg,
-                                  ),
-                                  onToggleKeyframe: () =>
-                                      notifier.toggleKeyframeAtPlayhead(
-                                    clip.id,
-                                    TransformParam.rotationDeg,
-                                  ),
-                                  onPrevKeyframe: () =>
-                                      notifier.seekToPreviousKeyframe(
-                                    clip.id,
-                                    param: TransformParam.rotationDeg,
-                                  ),
-                                  onNextKeyframe: () =>
-                                      notifier.seekToNextKeyframe(
-                                    clip.id,
-                                    param: TransformParam.rotationDeg,
-                                  ),
-                                  onSelectInterpolation: (interp) =>
-                                      notifier.setKeyframeInterpolation(
-                                    clip.id,
-                                    TransformParam.rotationDeg,
-                                    interp,
-                                    offsetUs: localUs,
-                                  ),
-                                ),
-                                _SectionHeader(title: s.opacity),
-                                _KeyframedSliderRow(
-                                  label: s.opacity,
-                                  param: TransformParam.opacity,
-                                  track: clip.transform.opacityTrack,
-                                  localOffsetUs: localUs,
-                                  toleranceUs: tolUs,
-                                  value: evalTr.opacity.clamp(0.0, 1.0),
-                                  min: 0.0,
-                                  max: 1.0,
-                                  valueText:
-                                      '${(evalTr.opacity * 100).round()}%',
-                                  isRu: s.isRu,
-                                  onStart: () => _sliderStartSnapshot = clip,
-                                  onChange: (v) =>
-                                      notifier.previewClipTransient(
-                                    notifier.applyTransformValueAtPlayhead(
-                                      clip,
-                                      TransformParam.opacity,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onEnd: (v) => _commitSlider(
-                                    notifier,
-                                    (base) =>
-                                        notifier.applyTransformValueAtPlayhead(
-                                      base,
-                                      TransformParam.opacity,
-                                      v,
-                                      atLocalOffsetUs: localUs,
-                                    ),
-                                  ),
-                                  onToggleAnimation: () =>
-                                      notifier.toggleParamAnimationEnabled(
-                                    clip.id,
-                                    TransformParam.opacity,
-                                  ),
-                                  onToggleKeyframe: () =>
-                                      notifier.toggleKeyframeAtPlayhead(
-                                    clip.id,
-                                    TransformParam.opacity,
-                                  ),
-                                  onPrevKeyframe: () =>
-                                      notifier.seekToPreviousKeyframe(
-                                    clip.id,
-                                    param: TransformParam.opacity,
-                                  ),
-                                  onNextKeyframe: () =>
-                                      notifier.seekToNextKeyframe(
-                                    clip.id,
-                                    param: TransformParam.opacity,
-                                  ),
-                                  onSelectInterpolation: (interp) =>
-                                      notifier.setKeyframeInterpolation(
-                                    clip.id,
-                                    TransformParam.opacity,
-                                    interp,
-                                    offsetUs: localUs,
-                                  ),
-                                ),
-                              ],
-                            );
-                          },
-                        ),
-                        const SizedBox(height: 10),
-                        _SectionHeader(
-                          title: s.colorAndEffects,
-                          onReset: () => notifier.updateClip(
-                            clip.copyWith(effects: const ClipEffects()),
-                            description: 'Reset effects',
-                          ),
-                        ),
                         _SliderRow(
                           label: s.brightness,
                           value: clip.effects.brightness.clamp(-0.8, 0.8),
@@ -796,16 +558,20 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                             ),
                           ),
                         ),
-                      ],
-                      if (clip.kind == ClipKind.video ||
-                          clip.kind == ClipKind.image) ...[
-                        const SizedBox(height: 10),
-                        _SectionHeader(
-                          title: s.crop,
-                          onReset: () => notifier.updateClip(
-                            clip.copyWith(crop: const ClipCrop()),
-                          ),
-                        ),
+                                ],
+                              ),
+                        if (clip.kind == ClipKind.video ||
+                            clip.kind == ClipKind.image)
+                          (_) => Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const SizedBox(height: 10),
+                                  _SectionHeader(
+                                    title: s.crop,
+                                    onReset: () => notifier.updateClip(
+                                      clip.copyWith(crop: const ClipCrop()),
+                                    ),
+                                  ),
                         _SliderRow(
                           label: s.isRu ? 'Слева' : 'Left',
                           value: clip.crop.left,
@@ -870,12 +636,16 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                                 crop: base.crop.copyWith(bottom: v)),
                           ),
                         ),
-                      ],
-                      if (!clip.videoOnly &&
-                          (clip.kind == ClipKind.video ||
-                           clip.kind == ClipKind.audio)) ...[
-                        const SizedBox(height: 10),
-                        _SectionHeader(title: s.audio),
+                                ],
+                              ),
+                        if (!clip.videoOnly &&
+                            (clip.kind == ClipKind.video ||
+                                clip.kind == ClipKind.audio))
+                          (_) => Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  const SizedBox(height: 10),
+                                  _SectionHeader(title: s.audio),
                         _SliderRow(
                           label: s.volume,
                           value: clip.volume.clamp(0.0, 2.0),
@@ -924,12 +694,93 @@ class _PropertiesPanelState extends ConsumerState<PropertiesPanel> {
                                 fadeOutUs: (v * 1000000).round()),
                           ),
                         ),
-                      ],
-                    ],
+                                ],
+                              ),
+                      ];
+                      return ListView.builder(
+                        padding: const EdgeInsets.all(12),
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(24),
+                        itemCount: sections.length,
+                        itemBuilder: (ctx, i) => sections[i](ctx),
+                      );
+                    },
                   ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildKeyframedParamItem({
+    required TimelineClip clip,
+    required ProjectNotifier notifier,
+    required String label,
+    required TransformParam param,
+    required KeyframeTrack track,
+    required double min,
+    required double max,
+    required double Function(ClipTransform tr) readValue,
+    required String Function(ClipTransform tr) formatValue,
+    required bool isRu,
+  }) {
+    Widget buildRow(int playheadUs) {
+      final localUs = notifier.clipLocalOffsetAtPlayheadUs(
+        clip,
+        atTimelineUs: playheadUs,
+      );
+      final evalTr = clip.transform.evaluateAt(localUs);
+      return _KeyframedSliderRow(
+        label: label,
+        param: param,
+        track: track,
+        localOffsetUs: localUs,
+        toleranceUs: notifier.keyframeMatchToleranceUs,
+        value: readValue(evalTr),
+        min: min,
+        max: max,
+        valueText: formatValue(evalTr),
+        isRu: isRu,
+        onStart: () => _sliderStartSnapshot = clip,
+        onChange: (v) => notifier.previewClipTransient(
+          notifier.applyTransformValueAtPlayhead(
+            clip,
+            param,
+            v,
+            atLocalOffsetUs: localUs,
+          ),
+        ),
+        onEnd: (v) => _commitSlider(
+          notifier,
+          (base) => notifier.applyTransformValueAtPlayhead(
+            base,
+            param,
+            v,
+            atLocalOffsetUs: localUs,
+          ),
+        ),
+        onToggleAnimation: () =>
+            notifier.toggleParamAnimationEnabled(clip.id, param),
+        onToggleKeyframe: () =>
+            notifier.toggleKeyframeAtPlayhead(clip.id, param),
+        onPrevKeyframe: () =>
+            notifier.seekToPreviousKeyframe(clip.id, param: param),
+        onNextKeyframe: () =>
+            notifier.seekToNextKeyframe(clip.id, param: param),
+        onSelectInterpolation: (interp) => notifier.setKeyframeInterpolation(
+          clip.id,
+          param,
+          interp,
+          offsetUs: localUs,
+        ),
+      );
+    }
+
+    if (!track.isActive) {
+      return buildRow(0);
+    }
+    return ValueListenableBuilder<int>(
+      valueListenable: ref.read(playbackProvider.notifier).playheadUs,
+      builder: (_, playheadUs, _) => buildRow(playheadUs),
     );
   }
 

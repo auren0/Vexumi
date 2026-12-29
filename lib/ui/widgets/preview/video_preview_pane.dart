@@ -157,14 +157,23 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
         .watch(projectProvider
             .select(ref.read(projectProvider.notifier).settledState))
         .project;
-    final playbackState = ref.watch(playbackProvider);
+    final playbackUi = ref.watch(playbackProvider.select(
+      (p) => (
+        selectedClipId: p.selectedClipId,
+        isPlaying: p.isPlaying,
+        isFullscreen: p.isFullscreen,
+      ),
+    ));
     final playbackNotifier = ref.read(playbackProvider.notifier);
-    final settings = ref.watch(settingsProvider);
-    final s = AppStrings(settings.language);
-    final selectedClip = project.clipById(playbackState.selectedClipId);
+    final previewSettings = ref.watch(settingsProvider.select(
+      (s) => (language: s.language, previewQuality: s.previewQuality),
+    ));
+    final s = AppStrings(previewSettings.language);
+    final selectedClip = project.clipById(playbackUi.selectedClipId);
     final c = VexumiColors.of(context);
 
-    return Container(
+    return AnimatedContainer(
+      duration: kThemeChangeDuration,
       color: c.background,
       child: Column(
         children: [
@@ -184,57 +193,75 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                                 _dragClipTo(details, constraints.biggest),
                             onPanEnd: (_) => _endClipDrag(),
                             onPanCancel: _endClipDrag,
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: Colors.black,
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(
-                                  color: c.border,
-                                  width: 1,
-                                ),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Color(0x4D000000),
-                                    blurRadius: 16,
-                                    offset: Offset(0, 6),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                const Positioned.fill(
+                                  child: RepaintBoundary(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.all(
+                                            Radius.circular(6)),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Color(0x4D000000),
+                                            blurRadius: 16,
+                                            offset: Offset(0, 6),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                                   ),
-                                ],
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  engine.textureId >= 0
-                                      ? Texture(
-                                          textureId: engine.textureId,
-                                          filterQuality: FilterQuality.medium,
-                                        )
-                                      : _HeadlessPreviewFallback(
-                                          clipCount: project.clips.length,
-                                          selectedClip: selectedClip,
-                                        ),
-                                  if (_snapX)
-                                    Center(
-                                      key: const ValueKey('snap-guide-x'),
-                                      child: IgnorePointer(
-                                        child: Container(
-                                          width: 1,
-                                          color: c.primary,
-                                        ),
-                                      ),
+                                ),
+                                Container(
+                                  decoration: BoxDecoration(
+                                    color: Colors.black,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(
+                                      color: c.border,
+                                      width: 1,
                                     ),
-                                  if (_snapY)
-                                    Center(
-                                      key: const ValueKey('snap-guide-y'),
-                                      child: IgnorePointer(
-                                        child: Container(
-                                          height: 1,
-                                          color: c.primary,
-                                        ),
+                                  ),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      RepaintBoundary(
+                                        child: engine.textureId >= 0
+                                            ? Texture(
+                                                textureId: engine.textureId,
+                                                filterQuality:
+                                                    FilterQuality.medium,
+                                              )
+                                            : _HeadlessPreviewFallback(
+                                                clipCount: project.clips.length,
+                                                selectedClip: selectedClip,
+                                              ),
                                       ),
-                                    ),
-                                ],
-                              ),
+                                      if (_snapX)
+                                        Center(
+                                          key: const ValueKey('snap-guide-x'),
+                                          child: IgnorePointer(
+                                            child: Container(
+                                              width: 1,
+                                              color: c.primary,
+                                            ),
+                                          ),
+                                        ),
+                                      if (_snapY)
+                                        Center(
+                                          key: const ValueKey('snap-guide-y'),
+                                          child: IgnorePointer(
+                                            child: Container(
+                                              height: 1,
+                                              color: c.primary,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ),
                           );
                         },
@@ -242,22 +269,17 @@ class _VideoPreviewPaneState extends ConsumerState<VideoPreviewPane> {
                     ),
                   ),
                 ),
-                if (settings.showProfiler)
-                  Positioned(
-                    top: 12,
-                    left: 12,
-                    child: _ProfilerOverlay(snapshot: playbackState.profiler),
-                  ),
+                const _LiveProfilerOverlay(),
               ],
             ),
           ),
           _TransportBar(
             projectDurationUs: project.totalDurationUs,
             fps: project.fps,
-            isPlaying: playbackState.isPlaying,
-            isFullscreen: playbackState.isFullscreen,
+            isPlaying: playbackUi.isPlaying,
+            isFullscreen: playbackUi.isFullscreen,
             playheadListenable: playbackNotifier.playheadUs,
-            quality: settings.previewQuality,
+            quality: previewSettings.previewQuality,
             strings: s,
             onJumpStart: () => playbackNotifier.seekUs(0),
             onStepBack: () =>
@@ -302,6 +324,24 @@ class _HeadlessPreviewFallback extends StatelessWidget {
             style: const TextStyle(color: Colors.white70, fontSize: 13),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _LiveProfilerOverlay extends ConsumerWidget {
+  const _LiveProfilerOverlay();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final show = ref.watch(settingsProvider.select((s) => s.showProfiler));
+    if (!show) return const SizedBox.shrink();
+    final snapshot = ref.watch(playbackProvider.select((p) => p.profiler));
+    return Positioned(
+      top: 12,
+      left: 12,
+      child: RepaintBoundary(
+        child: _ProfilerOverlay(snapshot: snapshot),
       ),
     );
   }
@@ -407,19 +447,13 @@ class _TransportBar extends StatelessWidget {
             // fullscreen) needs a bit more room; below this width it would
             // overflow. The compact variant scrolls horizontally instead.
             final compact = constraints.maxWidth < 860;
-            final timecodeWidget = ValueListenableBuilder<int>(
-              valueListenable: playheadListenable,
-              builder: (_, posUs, _) {
-                return Text(
-                  '${formatTimecode(posUs, fps)} / ${formatTimecode(projectDurationUs, fps)}',
-                  style: TextStyle(
-                    fontFamily: fontFamily,
-                    fontSize: compact ? 11 : 12,
-                    fontWeight: FontWeight.w600,
-                    color: c.textPrimary,
-                  ),
-                );
-              },
+            final timecodeWidget = _TimecodeDisplay(
+              playheadListenable: playheadListenable,
+              projectDurationUs: projectDurationUs,
+              fps: fps,
+              fontFamily: fontFamily,
+              fontSize: compact ? 11 : 12,
+              color: c.textPrimary,
             );
 
             final btnConstraints = compact
@@ -535,7 +569,12 @@ class _TransportBar extends StatelessWidget {
                 children: [
                   timecodeWidget,
                   const Spacer(),
-                  ...transportControls,
+                  RepaintBoundary(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: transportControls,
+                    ),
+                  ),
                   const Spacer(),
                   qualityDropdown,
                   fullscreenButton,
@@ -552,9 +591,11 @@ class _TransportBar extends StatelessWidget {
                   children: [
                     timecodeWidget,
                     const SizedBox(width: 8),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: transportControls,
+                    RepaintBoundary(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: transportControls,
+                      ),
                     ),
                     const SizedBox(width: 6),
                     Row(
@@ -564,6 +605,110 @@ class _TransportBar extends StatelessWidget {
                   ],
                 ),
               ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Timecode readout with tabular figures and fixed width computed from the
+/// widest digit in the active font, isolated inside a [RepaintBoundary] so
+/// playback ticks never shift transport controls or repaint adjacent buttons.
+class _TimecodeDisplay extends StatelessWidget {
+  const _TimecodeDisplay({
+    required this.playheadListenable,
+    required this.projectDurationUs,
+    required this.fps,
+    required this.fontFamily,
+    required this.fontSize,
+    required this.color,
+  });
+
+  final ValueNotifier<int> playheadListenable;
+  final int projectDurationUs;
+  final FrameRate fps;
+  final String? fontFamily;
+  final double fontSize;
+  final Color color;
+
+  static final Map<(String?, double, int, double), double> _widthCache =
+      <(String?, double, int, double), double>{};
+
+  static double _fixedWidthFor({
+    required String? fontFamily,
+    required double fontSize,
+    required String totalStr,
+    required TextScaler textScaler,
+    required TextDirection textDirection,
+  }) {
+    final scaleKey = textScaler.scale(1.0);
+    final key = (fontFamily, fontSize, totalStr.length, scaleKey);
+    final cached = _widthCache[key];
+    if (cached != null) return cached;
+
+    final baseStyle = TextStyle(
+      fontFamily: fontFamily,
+      fontSize: fontSize,
+      fontWeight: FontWeight.w600,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+    // Measure every digit template (0..9) so the box width is guaranteed to fit
+    // any timecode without wrapping or shifting even on fonts lacking `tnum`.
+    var maxWidth = 0.0;
+    for (var d = 0; d <= 9; d++) {
+      final ch = '$d';
+      final sampleHalf = totalStr.replaceAll(RegExp(r'\d'), ch);
+      final sample = '$sampleHalf / $sampleHalf';
+      final tp = TextPainter(
+        text: TextSpan(text: sample, style: baseStyle),
+        maxLines: 1,
+        textDirection: textDirection,
+        textScaler: textScaler,
+      )..layout();
+      if (tp.width > maxWidth) {
+        maxWidth = tp.width;
+      }
+      tp.dispose();
+    }
+    final width = maxWidth.ceilToDouble() + 1.0;
+    _widthCache[key] = width;
+    return width;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalStr = formatTimecode(projectDurationUs, fps);
+    final fixedWidth = _fixedWidthFor(
+      fontFamily: fontFamily,
+      fontSize: fontSize,
+      totalStr: totalStr,
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+    );
+    final style = TextStyle(
+      fontFamily: fontFamily,
+      fontSize: fontSize,
+      fontWeight: FontWeight.w600,
+      color: color,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+    return RepaintBoundary(
+      child: SizedBox(
+        key: const ValueKey('transport-timecode'),
+        width: fixedWidth,
+        child: ValueListenableBuilder<int>(
+          valueListenable: playheadListenable,
+          builder: (_, posUs, _) {
+            return Text(
+              '${formatTimecode(posUs, fps)} / $totalStr',
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.visible,
+              style: style,
             );
           },
         ),

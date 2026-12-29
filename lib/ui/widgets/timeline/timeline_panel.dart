@@ -115,6 +115,48 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
   int _maxTimelineUs = 60000000;
   double _totalContentWidth = 1200.0;
 
+  // O(1) lookup caches rebuilt only when project.clips / assets / fps change.
+  List<TimelineClip>? _cachedClips;
+  List<MediaAsset>? _cachedAssets;
+  FrameRate? _cachedFps;
+  Map<String, MediaAsset> _assetsById = const {};
+  Map<String, List<TimelineClip>> _clipsByTrackId = const {};
+  Map<String, List<TimelineClip>> _clipGroupByGroupId = const {};
+  final Map<String, List<TimelineClip>> _linkedGroupCache = {};
+
+  void _ensureProjectLookups(VideoProject project) {
+    if (!identical(project.assets, _cachedAssets)) {
+      _cachedAssets = project.assets;
+      _assetsById = {for (final a in project.assets) a.id: a};
+    }
+    if (!identical(project.clips, _cachedClips) || project.fps != _cachedFps) {
+      _cachedClips = project.clips;
+      _cachedFps = project.fps;
+      final byTrack = <String, List<TimelineClip>>{};
+      final byGroup = <String, List<TimelineClip>>{};
+      for (final cl in project.clips) {
+        (byTrack[cl.trackId] ??= <TimelineClip>[]).add(cl);
+        final gid = cl.groupId;
+        if (gid != null && gid.isNotEmpty) {
+          (byGroup[gid] ??= <TimelineClip>[]).add(cl);
+        }
+      }
+      _clipsByTrackId = byTrack;
+      _clipGroupByGroupId = byGroup;
+      _linkedGroupCache.clear();
+    }
+  }
+
+  List<TimelineClip> _resolveLinkedGroupCached(
+    VideoProject project,
+    TimelineClip clip,
+  ) {
+    return _linkedGroupCache.putIfAbsent(
+      clip.id,
+      () => RippleEditRules.resolveLinkedGroup(project, clip),
+    );
+  }
+
   String? _draggingClipId;
   int? _dragPreviewStartUs;
   int? _dragPreviewDurationUs;
@@ -601,6 +643,7 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
     final c = VexumiColors.of(context);
     final windowDrop = ref.watch(windowDropProvider);
     final fontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
+    _ensureProjectLookups(project);
 
     final headerWidth = widget.isCompact ? 112.0 : 172.0;
 
@@ -831,18 +874,20 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                             builder: (ctx, rootCandidate, _) {
                               return Listener(
                                 onPointerSignal: _retainVerticalWheel,
-                                child: Scrollbar(
-                                  controller: _hScroll,
-                                  thumbVisibility: true,
-                                  child: SingleChildScrollView(
-                                    controller: _hScroll,
-                                    scrollDirection: Axis.horizontal,
-                                    child: SizedBox(
-                                      width:
-                                          math.max(viewportWidth, contentWidth),
-                                      child: AnimatedBuilder(
-                                        animation: _hScroll,
-                                        builder: (ctx, _) {
+                                child: Stack(
+                                  children: [
+                                    Scrollbar(
+                                      controller: _hScroll,
+                                      thumbVisibility: true,
+                                      child: SingleChildScrollView(
+                                        controller: _hScroll,
+                                        scrollDirection: Axis.horizontal,
+                                        child: SizedBox(
+                                          width: math.max(
+                                              viewportWidth, contentWidth),
+                                          child: AnimatedBuilder(
+                                            animation: _hScroll,
+                                            builder: (ctx, _) {
                                           final scrollX = _hScroll.hasClients
                                               ? _hScroll.offset
                                               : 0.0;
@@ -932,32 +977,45 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                                                             .tracks[trackIdx];
                                                         // Keep dragged clip in its original track lane during the gesture
                                                         // so its GestureDetector is NEVER unmounted mid-drag.
+                                                        final allOnTrack =
+                                                            _clipsByTrackId[
+                                                                    track.id] ??
+                                                                const <TimelineClip>[];
                                                         final trackClips =
-                                                            project.clips
-                                                                .where((cl) {
-                                                          if (cl.trackId !=
-                                                              track.id) {
-                                                            return false;
-                                                          }
+                                                            <TimelineClip>[];
+                                                        for (final cl
+                                                            in allOnTrack) {
                                                           if (cl.id ==
                                                               _draggingClipId) {
-                                                            return true;
+                                                            trackClips.add(cl);
+                                                            continue;
                                                           }
                                                           final sUs = cl
                                                               .timelineStartUs;
                                                           final dUs =
                                                               cl.durationUs;
-                                                          return (sUs + dUs) >=
+                                                          if ((sUs + dUs) >=
                                                                   visibleStartUs &&
                                                               sUs <=
-                                                                  visibleEndUs;
-                                                        }).toList();
+                                                                  visibleEndUs) {
+                                                            trackClips.add(cl);
+                                                          }
+                                                        }
 
                                                         return _TrackLane(
                                                           track: track,
                                                           clips: trackClips,
                                                           projectTracks:
                                                               project.tracks,
+                                                          assetsById:
+                                                              _assetsById,
+                                                          clipGroupByGroupId:
+                                                              _clipGroupByGroupId,
+                                                          resolveLinkedGroup:
+                                                              (cl) =>
+                                                                  _resolveLinkedGroupCached(
+                                                                      project,
+                                                                      cl),
                                                           currentTrackIdx:
                                                               trackIdx,
                                                           trackHeight:
@@ -2232,37 +2290,30 @@ class _TimelinePanelState extends ConsumerState<TimelinePanel>
                                                     ),
                                                   ),
                                                 ),
-                                              Positioned.fill(
-                                                child: IgnorePointer(
-                                                  child: RepaintBoundary(
-                                                    child:
-                                                        ValueListenableBuilder<
-                                                            int>(
-                                                      valueListenable:
-                                                          playbackNotifier
-                                                              .playheadUs,
-                                                      builder: (_, posUs, _) {
-                                                        return CustomPaint(
-                                                          painter:
-                                                              _PlayheadPainter(
-                                                            x: _usToPx(posUs,
-                                                                pxPerSec),
-                                                            rulerHeight:
-                                                                _rulerHeight,
-                                                            color: c.playhead,
-                                                          ),
-                                                        );
-                                                      },
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
                                             ],
                                           );
                                         },
                                       ),
                                     ),
                                   ),
+                                ),
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: RepaintBoundary(
+                                          child: CustomPaint(
+                                            painter: _PlayheadPainter(
+                                              playheadUs:
+                                                  playbackNotifier.playheadUs,
+                                              scrollController: _hScroll,
+                                              pxPerSec: pxPerSec,
+                                              rulerHeight: _rulerHeight,
+                                              color: c.playhead,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               );
                             },
@@ -3131,6 +3182,9 @@ class _TrackLane extends ConsumerWidget {
     required this.pxPerSec,
     required this.editTool,
     required this.strings,
+    required this.assetsById,
+    required this.clipGroupByGroupId,
+    required this.resolveLinkedGroup,
     required this.selectedClipIds,
     required this.draggingClipId,
     required this.dragPreviewStartUs,
@@ -3169,6 +3223,9 @@ class _TrackLane extends ConsumerWidget {
   final double pxPerSec;
   final TimelineEditTool editTool;
   final AppStrings strings;
+  final Map<String, MediaAsset> assetsById;
+  final Map<String, List<TimelineClip>> clipGroupByGroupId;
+  final List<TimelineClip> Function(TimelineClip clip) resolveLinkedGroup;
   final Set<String> selectedClipIds;
   final String? draggingClipId;
   final int? dragPreviewStartUs;
@@ -3205,10 +3262,6 @@ class _TrackLane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final project = ref
-        .watch(projectProvider
-            .select(ref.read(projectProvider.notifier).settledState))
-        .project;
     final c = VexumiColors.of(context);
 
     return DragTarget<Object>(
@@ -3294,20 +3347,18 @@ class _TrackLane extends ConsumerWidget {
                 for (final clip in clips)
                   Builder(
                     builder: (ctx) {
-                      final linkedGroup =
-                          RippleEditRules.resolveLinkedGroup(project, clip);
+                      final linkedGroup = resolveLinkedGroup(clip);
                       final isLinked = linkedGroup.length > 1;
                       final isLinkedPartnerSelected = isLinked &&
                           linkedGroup.any((m) =>
                               m.id != clip.id &&
                               selectedClipIds.contains(m.id));
-                      final clipGroup = RippleEditRules.resolveClipGroup(
-                        project,
-                        clip,
-                        includeLinkedAv: false,
-                      );
+                      final gid = clip.groupId;
+                      final clipGroup = (gid != null && gid.isNotEmpty)
+                          ? (clipGroupByGroupId[gid] ?? <TimelineClip>[clip])
+                          : <TimelineClip>[clip];
                       final isGrouped =
-                          clip.groupId != null && clipGroup.length > 1;
+                          gid != null && gid.isNotEmpty && clipGroup.length > 1;
                       final isGroupPartnerSelected = isGrouped &&
                           clipGroup.any((m) =>
                               m.id != clip.id &&
@@ -3327,10 +3378,24 @@ class _TrackLane extends ConsumerWidget {
                           audioPart.timelineEndUs >
                               videoPart.timelineEndUs + 1000;
 
+                      final clipColor = switch (clip.kind) {
+                        ClipKind.video => c.videoClip,
+                        ClipKind.image => c.imageClip,
+                        ClipKind.audio => c.audioClip,
+                        ClipKind.text => c.textClip,
+                      };
+                      final partnerColor = isGroupPartnerSelected
+                          ? c.success
+                          : (isLinkedPartnerSelected ? c.secondary : null);
+
                       return _TimelineClipWidget(
                         key: ValueKey(clip.id),
                         clip: clip,
-                        asset: project.assetById(clip.assetId),
+                        asset: clip.assetId != null
+                            ? assetsById[clip.assetId!]
+                            : null,
+                        clipColor: clipColor,
+                        partnerColor: partnerColor,
                         strings: strings,
                         trackLocked: track.locked,
                         trackHeight: trackHeight,
@@ -3426,6 +3491,8 @@ class _TimelineClipWidget extends StatefulWidget {
     super.key,
     required this.clip,
     required this.asset,
+    required this.clipColor,
+    this.partnerColor,
     required this.strings,
     required this.trackLocked,
     required this.trackHeight,
@@ -3473,6 +3540,8 @@ class _TimelineClipWidget extends StatefulWidget {
 
   final TimelineClip clip;
   final MediaAsset? asset;
+  final Color clipColor;
+  final Color? partnerColor;
   final AppStrings strings;
   final bool trackLocked;
   final double trackHeight;
@@ -3529,6 +3598,37 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
   int _startSnapshotUs = 0;
   int _durSnapshotUs = 0;
   int _srcInSnapshotUs = 0;
+  String? _checkedThumbPath;
+  File? _cachedThumbFile;
+  bool _cachedThumbExists = false;
+
+  void _syncThumbCache() {
+    final path = widget.asset?.thumbnailPath;
+    if (path == _checkedThumbPath) return;
+    _checkedThumbPath = path;
+    if (path == null || path.isEmpty) {
+      _cachedThumbFile = null;
+      _cachedThumbExists = false;
+    } else {
+      final f = File(path);
+      _cachedThumbFile = f;
+      _cachedThumbExists = f.existsSync();
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _syncThumbCache();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TimelineClipWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.asset?.thumbnailPath != widget.asset?.thumbnailPath) {
+      _syncThumbCache();
+    }
+  }
 
   int get _effectiveStartUs =>
       widget.overrideStartUs ?? widget.clip.timelineStartUs;
@@ -3740,23 +3840,16 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
 
   @override
   Widget build(BuildContext context) {
-    final c = VexumiColors.of(context);
     final leftPx = (_effectiveStartUs / 1000000.0) * widget.pxPerSec;
     final widthPx =
         math.max(18.0, (_effectiveDurUs / 1000000.0) * widget.pxPerSec);
     final topPx = 4.0 + (widget.previewTrackDelta * widget.trackHeight);
 
-    final baseColor = switch (widget.clip.kind) {
-      ClipKind.video => c.videoClip,
-      ClipKind.image => c.imageClip,
-      ClipKind.audio => c.audioClip,
-      ClipKind.text => c.textClip,
-    };
+    final baseColor = widget.clipColor;
+    final partnerColor = widget.partnerColor;
 
-    final thumbFile = widget.asset?.thumbnailPath != null
-        ? File(widget.asset!.thumbnailPath!)
-        : null;
-    final hasThumb = thumbFile != null && thumbFile.existsSync();
+    final thumbFile = _cachedThumbFile;
+    final hasThumb = _cachedThumbExists && thumbFile != null;
     final peaks = widget.asset?.waveformPeaks ?? const [];
     final maxSrcUs = math.max(1, widget.clip.maxSourceDurationUs);
     final usedSrcUs = (_effectiveDurUs * widget.clip.speed).round();
@@ -3816,11 +3909,7 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
             border: Border.all(
               color: widget.isSelected
                   ? _kSelectionBlue
-                  : (widget.isGroupPartnerSelected
-                      ? c.success
-                      : (widget.isLinkedPartnerSelected
-                          ? c.secondary
-                          : baseColor.withValues(alpha: 0.95))),
+                  : (partnerColor ?? baseColor.withValues(alpha: 0.95)),
               width: widget.isSelected
                   ? 2.5
                   : ((widget.isGroupPartnerSelected ||
@@ -3836,10 +3925,10 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
                       spreadRadius: 1,
                     ),
                   ]
-                : (widget.isGroupPartnerSelected
+                : (widget.isGroupPartnerSelected && partnerColor != null
                     ? [
                         BoxShadow(
-                          color: c.success.withValues(alpha: 0.42),
+                          color: partnerColor.withValues(alpha: 0.42),
                           blurRadius: 5,
                           spreadRadius: 0.5,
                         ),
@@ -3970,7 +4059,7 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
                         offsetsUs: widget.clip.transform.allKeyframeOffsetsUs,
                         durationUs: _effectiveDurUs,
                         pxPerSec: widget.pxPerSec,
-                        color: c.warning,
+                        color: VexumiColors.of(context).warning,
                         isSelected: widget.isSelected,
                       ),
                     ),
@@ -4150,14 +4239,18 @@ class _TimeRulerPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final leftPx = math.max(0.0, (visibleStartUs / 1000000.0) * pxPerSec);
+    final rightPx =
+        math.min(size.width, (visibleEndUs / 1000000.0) * pxPerSec);
     final bg = Paint()..color = palette.surfaceElevated;
-    canvas.drawRect(Offset.zero & size, bg);
+    canvas.drawRect(
+        Rect.fromLTRB(leftPx, 0, math.max(leftPx, rightPx), size.height), bg);
 
     final borderPaint = Paint()
       ..color = palette.border
       ..strokeWidth = 1;
-    canvas.drawLine(Offset(0, size.height - 0.5),
-        Offset(size.width, size.height - 0.5), borderPaint);
+    canvas.drawLine(Offset(leftPx, size.height - 0.5),
+        Offset(math.max(leftPx, rightPx), size.height - 0.5), borderPaint);
 
     final stepsSec = [0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
     var stepSec = 60.0;
@@ -4176,6 +4269,11 @@ class _TimeRulerPainter extends CustomPainter {
     final subTickPaint = Paint()
       ..color = palette.border
       ..strokeWidth = 1;
+    final labelStyle = TextStyle(
+      fontSize: 10,
+      fontFamily: fontFamily,
+      color: palette.textSecondary,
+    );
 
     for (var tUs = firstTickUs; tUs <= visibleEndUs + stepUs; tUs += stepUs) {
       final x = (tUs / 1000000.0) * pxPerSec;
@@ -4186,15 +4284,12 @@ class _TimeRulerPainter extends CustomPainter {
       final tp = TextPainter(
         text: TextSpan(
           text: formatShortDuration(tUs),
-          style: TextStyle(
-            fontSize: 10,
-            fontFamily: fontFamily,
-            color: palette.textSecondary,
-          ),
+          style: labelStyle,
         ),
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, Offset(x + 4, 4));
+      tp.dispose();
 
       final subStepPx = (stepSec * pxPerSec) / 5.0;
       for (var k = 1; k < 5; k++) {
@@ -4276,17 +4371,24 @@ class _TimeRulerPainter extends CustomPainter {
 
 class _PlayheadPainter extends CustomPainter {
   _PlayheadPainter({
-    required this.x,
+    required this.playheadUs,
+    required this.scrollController,
+    required this.pxPerSec,
     required this.rulerHeight,
     required this.color,
-  });
+  }) : super(repaint: Listenable.merge([playheadUs, scrollController]));
 
-  final double x;
+  final ValueListenable<int> playheadUs;
+  final ScrollController scrollController;
+  final double pxPerSec;
   final double rulerHeight;
   final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final scrollX =
+        scrollController.hasClients ? scrollController.offset : 0.0;
+    final x = (playheadUs.value / 1000000.0) * pxPerSec - scrollX;
     if (x < -10 || x > size.width + 10) return;
     final paint = Paint()
       ..color = color
@@ -4305,7 +4407,11 @@ class _PlayheadPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _PlayheadPainter oldDelegate) =>
-      oldDelegate.x != x || oldDelegate.color != color;
+      oldDelegate.pxPerSec != pxPerSec ||
+      oldDelegate.rulerHeight != rulerHeight ||
+      oldDelegate.color != color ||
+      oldDelegate.playheadUs != playheadUs ||
+      oldDelegate.scrollController != scrollController;
 }
 
 class _WaveformPainter extends CustomPainter {

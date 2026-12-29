@@ -48,8 +48,8 @@ class _TwitchClipsDialogState extends ConsumerState<TwitchClipsDialog> {
   @override
   Widget build(BuildContext context) {
     final integrations = ref.watch(platformIntegrationsProvider);
-    final settings = ref.watch(settingsProvider);
-    final s = AppStrings(settings.language);
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
+    final s = AppStrings(lang);
     final isRu = s.isRu;
     final c = VexumiColors.of(context);
 

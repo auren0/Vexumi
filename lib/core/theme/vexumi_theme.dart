@@ -496,11 +496,29 @@ class VexumiSpacing {
   static const double radiusLg = 14;
 }
 
+final Map<(AppThemeMode, AppFontFamily), ThemeData> _vexumiThemeCache =
+    <(AppThemeMode, AppFontFamily), ThemeData>{};
+
 ThemeData buildVexumiTheme({
   AppThemeMode themeMode = AppThemeMode.dark,
   AppFontFamily fontFamily = AppFontFamily.system,
 }) {
   VexumiColors.setActiveMode(themeMode);
+  final key = (themeMode, fontFamily);
+  final cached = _vexumiThemeCache[key];
+  if (cached != null) return cached;
+  final theme = _createVexumiTheme(
+    themeMode: themeMode,
+    fontFamily: fontFamily,
+  );
+  _vexumiThemeCache[key] = theme;
+  return theme;
+}
+
+ThemeData _createVexumiTheme({
+  required AppThemeMode themeMode,
+  required AppFontFamily fontFamily,
+}) {
   final p = VexumiPalette.forMode(themeMode);
   final isLight = themeMode == AppThemeMode.light;
   final brightness = isLight ? Brightness.light : Brightness.dark;
@@ -586,7 +604,6 @@ ThemeData buildVexumiTheme({
     hoverColor: p.hoverOverlay,
     focusColor: p.focusOverlay,
     textTheme: fullTextTheme,
-    primaryTextTheme: fullTextTheme,
     iconTheme: IconThemeData(
       color: p.textSecondary,
       size: 18,

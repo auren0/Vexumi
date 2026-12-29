@@ -107,8 +107,10 @@ class PlaybackUiState {
 class PlaybackNotifier extends Notifier<PlaybackUiState> {
   /// Isolated ValueNotifier so playback ticks only repaint playhead & timecode.
   final ValueNotifier<int> playheadUs = ValueNotifier<int>(0);
+  Ticker? _playbackTicker;
   Timer? _pollTimer;
-  int _pollTickCount = 0;
+  int _lastProfilerUpdateUs = 0;
+  final Stopwatch _profilerClock = Stopwatch();
   int? _seekFrameCallbackId;
   int? _pendingSeekUs;
   int? _lastDispatchedSeekUs;
@@ -116,11 +118,14 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   @visibleForTesting
   int debugEngineSeekCount = 0;
 
+  @visibleForTesting
+  bool get isUsingVsyncTicker => _playbackTicker?.isActive ?? false;
+
   @override
   PlaybackUiState build() {
     ref.onDispose(() {
       _cancelSeekFrameCallback();
-      _pollTimer?.cancel();
+      _stopPolling();
       playheadUs.dispose();
     });
     return PlaybackUiState();
@@ -296,8 +301,7 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     flushPendingSeek();
     final engine = ref.read(engineControllerProvider);
     engine.pause();
-    _pollTimer?.cancel();
-    _pollTimer = null;
+    _stopPolling();
     final snap = engine.readPlaybackState();
     if (engine.isNativeReady) {
       playheadUs.value = snap.positionUs;
@@ -377,28 +381,59 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     }
   }
 
-  void _startPolling() {
+  void _stopPolling() {
+    _playbackTicker?.stop();
+    _playbackTicker?.dispose();
+    _playbackTicker = null;
     _pollTimer?.cancel();
-    _pollTickCount = 0;
-    _pollTimer = Timer.periodic(const Duration(milliseconds: 24), (_) {
-      final engine = ref.read(engineControllerProvider);
-      if (!engine.isNativeReady) return;
-      final snap = engine.readPlaybackState();
+    _pollTimer = null;
+    _profilerClock.stop();
+  }
+
+  void _startPolling() {
+    _stopPolling();
+    _profilerClock
+      ..reset()
+      ..start();
+    _lastProfilerUpdateUs = 0;
+    if (_tryScheduler() != null) {
+      // Drive playhead & timecode strictly on display vsync instead of a 24 ms timer.
+      _playbackTicker = Ticker(_onPlaybackTick)..start();
+    } else {
+      // Headless unit test fallback when no Flutter SchedulerBinding is bound.
+      _pollTimer = Timer.periodic(
+        const Duration(milliseconds: 16),
+        (_) => _pollEnginePlayback(),
+      );
+    }
+  }
+
+  void _onPlaybackTick(Duration _) {
+    _pollEnginePlayback();
+  }
+
+  void _pollEnginePlayback() {
+    if (!ref.mounted) {
+      _stopPolling();
+      return;
+    }
+    final engine = ref.read(engineControllerProvider);
+    if (!engine.isNativeReady) return;
+    final snap = engine.readPlaybackState();
+    if (playheadUs.value != snap.positionUs) {
       playheadUs.value = snap.positionUs;
-      if (!snap.isPlaying && state.isPlaying) {
-        _pollTimer?.cancel();
-        _pollTimer = null;
-        state = state.copyWith(isPlaying: false, profiler: snap);
-      } else {
-        _pollTickCount++;
-        // Avoid rebuilding Riverpod consumers at 41 Hz during playback unless
-        // the diagnostic profiler overlay is visible (throttled to ~6 Hz).
-        if (ref.read(settingsProvider).showProfiler &&
-            (_pollTickCount % 6 == 0)) {
-          state = state.copyWith(profiler: snap);
-        }
+    }
+    if (!snap.isPlaying && state.isPlaying) {
+      _stopPolling();
+      state = state.copyWith(isPlaying: false, profiler: snap);
+    } else if (ref.read(settingsProvider).showProfiler) {
+      // Throttle diagnostic profiler overlay updates to ~6 Hz independent of vsync rate.
+      final nowUs = _profilerClock.elapsedMicroseconds;
+      if (nowUs - _lastProfilerUpdateUs >= 160000) {
+        _lastProfilerUpdateUs = nowUs;
+        state = state.copyWith(profiler: snap);
       }
-    });
+    }
   }
 }
 

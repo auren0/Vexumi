@@ -63,8 +63,8 @@ class _VexumiAiPanelState extends ConsumerState<VexumiAiPanel> {
     final aiState = ref.watch(vexumiAiProvider);
     final projState = ref.watch(projectProvider
         .select(ref.read(projectProvider.notifier).settledState));
-    final settings = ref.watch(settingsProvider);
-    final s = AppStrings(settings.language);
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
+    final s = AppStrings(lang);
     final isRu = s.isRu;
     final c = VexumiColors.of(context);
 
