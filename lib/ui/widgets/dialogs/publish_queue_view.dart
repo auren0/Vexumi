@@ -12,6 +12,7 @@ import '../../../integrations/publish_queue.dart';
 import '../../../integrations/publish_scheduler.dart';
 import '../../../integrations/publish_time_zones.dart';
 import '../../../state/settings_provider.dart';
+import '../common/compact_switch_tile.dart';
 
 String publishDestinationName(PublishDestination d, bool isRu) => switch (d) {
   PublishDestination.youtubeVideo => 'YouTube',
@@ -1054,11 +1055,13 @@ class _PublishQueueDialogState extends ConsumerState<PublishQueueDialog> {
           ),
         for (final job in active) _jobTile(job, readOnly),
         if (finished.isNotEmpty)
-          SwitchListTile(
-            value: _showFinished,
-            onChanged: (value) => setState(() => _showFinished = value),
-            title: Text(
-              _tr(
+          Padding(
+            padding: const EdgeInsets.only(top: 6, bottom: 4),
+            child: CompactSwitchTile(
+              value: _showFinished,
+              onChanged: (value) => setState(() => _showFinished = value),
+              outlined: false,
+              title: _tr(
                 'Show finished (${finished.length})',
                 'Показать завершённые (${finished.length})',
               ),

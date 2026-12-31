@@ -24,7 +24,7 @@ Windows-видеоредактор. Flutter/Dart + Riverpod, SQLite (`sqlite3`),
 
 ## Правила UI
 - Только два шрифта во всём приложении: **Google Sans** (по умолчанию) и **JetBrains Mono** (моноширинный текст, таймкоды, код); другие шрифты не добавлять.
-- Все `Switch` должны быть маленькими и одинакового размера во всём приложении.
+- Все `Switch` должны быть маленькими и одинакового размера (`36×20`) во всём приложении: использовать только `VexumiSwitch` (`lib/ui/widgets/common/vexumi_switch.dart`) или `CompactSwitchTile` (`lib/ui/widgets/common/compact_switch_tile.dart`); прямые `Switch`, `SwitchListTile`, `CupertinoSwitch` вне `vexumi_switch.dart` запрещены (защита: `test/stage9_6_8_switch_guard_test.dart`).
 - Везде использовать `FluentIcons` (`fluentui_system_icons`); у каждого пункта выпадающего списка и меню должна быть своя `FluentIcon` (существующие иконки не переделывать без отдельной задачи).
 - Не использовать `contentPadding: EdgeInsets.zero` (и другие нулевые отступы) в `ListTile`, `SwitchListTile`, `CheckboxListTile`, `RadioListTile`, `ExpansionTile` (защита: `test/stage9_6_6_listtile_guard_test.dart`), и всегда скруглять углы `ListTile` (`RoundedRectangleBorder`).
 

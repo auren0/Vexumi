@@ -479,8 +479,8 @@ class _AutosaveSettingsSection extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SwitchListTile(
-            title: Text(s.autosave),
+          CompactSwitchTile(
+            title: s.autosave,
             value: auto.autosaveEnabled,
             onChanged: notifier.setAutosaveEnabled,
           ),
@@ -1335,40 +1335,12 @@ class _AiSettingsSectionState extends ConsumerState<_AiSettingsSection> {
           ),
           const SizedBox(height: 6),
 
-          Material(
-            color: aiState.cloudConsentGranted
-                ? c.primaryMuted
-                : c.surfaceElevated,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
-              side: BorderSide(
-                color: aiState.cloudConsentGranted
-                    ? c.primary.withValues(alpha: 0.45)
-                    : c.borderSubtle,
-              ),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: SwitchListTile(
-              dense: true,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-              ),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 2,
-              ),
-              hoverColor: aiState.cloudConsentGranted
-                  ? c.selectedMutedHoverOverlay
-                  : c.hoverOverlay,
-              title: Text(
-                isRu
-                    ? 'Разрешить отправку метаданных и аудио в выбранный облачный API'
-                    : 'Allow sending metadata & audio to the selected cloud API',
-                style: TextStyle(fontSize: 12.5, color: c.textPrimary),
-              ),
-              value: aiState.cloudConsentGranted,
-              onChanged: (v) => notifier.setCloudConsent(v),
-            ),
+          CompactSwitchTile(
+            title: isRu
+                ? 'Разрешить отправку метаданных и аудио в выбранный облачный API'
+                : 'Allow sending metadata & audio to the selected cloud API',
+            value: aiState.cloudConsentGranted,
+            onChanged: (v) => notifier.setCloudConsent(v),
           ),
         ],
       ],

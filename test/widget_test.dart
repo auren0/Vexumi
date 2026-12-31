@@ -376,10 +376,10 @@ void main() {
     expect(find.byType(SettingsView), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // Scroll SettingsView so _AiSettingsSection SwitchListTile and _PlatformOAuthBox build
+    // Scroll SettingsView so _AiSettingsSection CompactSwitchTile and _PlatformOAuthBox build
     await tester.drag(find.byType(ListView).first, const Offset(0, -600));
     await tester.pumpAndSettle();
-    expect(find.byType(SwitchListTile), findsWidgets);
+    expect(find.byType(CompactSwitchTile), findsWidgets);
     expect(tester.takeException(), isNull);
 
     // Verify across Dark, Light, and OLED themes
