@@ -35,7 +35,7 @@ class SettingsState {
   const SettingsState({
     this.language = AppLanguage.en,
     this.themeMode = AppThemeMode.dark,
-    this.fontFamily = AppFontFamily.system,
+    this.fontFamily = AppFontFamily.googleSans,
     this.previewQuality = PreviewQuality.half,
     this.snapEnabled = true,
     this.followPlayhead = true,

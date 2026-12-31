@@ -22,13 +22,12 @@ enum AppThemeMode {
 }
 
 enum AppFontFamily {
-  system('system', null),
   googleSans('google_sans', 'Google Sans'),
   jetbrainsMono('jetbrains_mono', 'JetBrains Mono');
 
   const AppFontFamily(this.storageKey, this.fontFamilyName);
   final String storageKey;
-  final String? fontFamilyName;
+  final String fontFamilyName;
 
   static AppFontFamily fromStorage(String? raw) {
     for (final f in AppFontFamily.values) {
@@ -36,7 +35,7 @@ enum AppFontFamily {
         return f;
       }
     }
-    return AppFontFamily.system;
+    return AppFontFamily.googleSans;
   }
 }
 
@@ -501,7 +500,7 @@ final Map<(AppThemeMode, AppFontFamily), ThemeData> _vexumiThemeCache =
 
 ThemeData buildVexumiTheme({
   AppThemeMode themeMode = AppThemeMode.dark,
-  AppFontFamily fontFamily = AppFontFamily.system,
+  AppFontFamily fontFamily = AppFontFamily.googleSans,
 }) {
   VexumiColors.setActiveMode(themeMode);
   final key = (themeMode, fontFamily);

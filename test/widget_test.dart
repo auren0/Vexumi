@@ -89,9 +89,9 @@ void main() {
       tester.element(find.byType(VexumiApp)),
     );
 
-    // Verify defaults: Dark theme & System font & MainMenuScreen open
+    // Verify defaults: Dark theme & Google Sans font & MainMenuScreen open
     expect(container.read(settingsProvider).themeMode, AppThemeMode.dark);
-    expect(container.read(settingsProvider).fontFamily, AppFontFamily.system);
+    expect(container.read(settingsProvider).fontFamily, AppFontFamily.googleSans);
     expect(find.byType(MainMenuScreen), findsOneWidget);
     expect(find.byType(EditorWorkspace), findsNothing);
 

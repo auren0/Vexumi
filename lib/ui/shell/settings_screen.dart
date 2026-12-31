@@ -385,15 +385,6 @@ class _TypographySettingsSection extends ConsumerWidget {
           ),
           const SizedBox(height: 12),
           _FontOptionTile(
-            font: AppFontFamily.system,
-            selected: typo.fontFamily == AppFontFamily.system,
-            title: s.fontSystemName,
-            description: s.fontSystemDesc,
-            sampleText: _sample,
-            onTap: () => notifier.setFontFamily(AppFontFamily.system),
-          ),
-          const SizedBox(height: 8),
-          _FontOptionTile(
             font: AppFontFamily.googleSans,
             selected: typo.fontFamily == AppFontFamily.googleSans,
             title: s.fontGoogleSansName,
