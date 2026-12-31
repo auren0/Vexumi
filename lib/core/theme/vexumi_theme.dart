@@ -22,13 +22,12 @@ enum AppThemeMode {
 }
 
 enum AppFontFamily {
-  system('system', null),
   googleSans('google_sans', 'Google Sans'),
   jetbrainsMono('jetbrains_mono', 'JetBrains Mono');
 
   const AppFontFamily(this.storageKey, this.fontFamilyName);
   final String storageKey;
-  final String? fontFamilyName;
+  final String fontFamilyName;
 
   static AppFontFamily fromStorage(String? raw) {
     for (final f in AppFontFamily.values) {
@@ -36,7 +35,7 @@ enum AppFontFamily {
         return f;
       }
     }
-    return AppFontFamily.system;
+    return AppFontFamily.googleSans;
   }
 }
 
@@ -501,7 +500,7 @@ final Map<(AppThemeMode, AppFontFamily), ThemeData> _vexumiThemeCache =
 
 ThemeData buildVexumiTheme({
   AppThemeMode themeMode = AppThemeMode.dark,
-  AppFontFamily fontFamily = AppFontFamily.system,
+  AppFontFamily fontFamily = AppFontFamily.googleSans,
 }) {
   VexumiColors.setActiveMode(themeMode);
   final key = (themeMode, fontFamily);
@@ -615,6 +614,9 @@ ThemeData _createVexumiTheme({
         hoverColor: p.hoverOverlay,
         focusColor: p.focusOverlay,
         highlightColor: p.pressedOverlay,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
+        ),
       ).copyWith(
         animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
@@ -640,6 +642,7 @@ ThemeData _createVexumiTheme({
         foregroundColor: p.onPrimary,
         disabledBackgroundColor: p.disabledBackground,
         disabledForegroundColor: p.disabledForeground,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         textStyle: ts(size: 13, weight: FontWeight.w600, color: p.onPrimary),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
@@ -664,6 +667,7 @@ ThemeData _createVexumiTheme({
         foregroundColor: p.textPrimary,
         disabledForegroundColor: p.disabledForeground,
         side: BorderSide(color: p.border),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         textStyle: ts(size: 13, weight: FontWeight.w500),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
@@ -683,7 +687,11 @@ ThemeData _createVexumiTheme({
       style: TextButton.styleFrom(
         foregroundColor: p.textPrimary,
         disabledForegroundColor: p.disabledForeground,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         textStyle: ts(size: 13, weight: FontWeight.w500),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
+        ),
       ).copyWith(
         animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
@@ -698,6 +706,9 @@ ThemeData _createVexumiTheme({
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
         animationDuration: Duration.zero,
+        padding: const WidgetStatePropertyAll(
+          EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        ),
         textStyle: WidgetStatePropertyAll(
           ts(size: 12.5, weight: FontWeight.w600),
         ),
@@ -819,6 +830,14 @@ ThemeData _createVexumiTheme({
     menuButtonTheme: MenuButtonThemeData(
       style: ButtonStyle(
         animationDuration: Duration.zero,
+        padding: const WidgetStatePropertyAll(
+          EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        ),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm),
+          ),
+        ),
         textStyle: WidgetStatePropertyAll(ts(size: 13)),
         foregroundColor: WidgetStatePropertyAll(p.textPrimary),
         overlayColor: WidgetStateProperty.resolveWith((states) {
@@ -853,9 +872,19 @@ ThemeData _createVexumiTheme({
       backgroundColor: p.surfaceElevated,
       selectedColor: p.primaryMuted,
       disabledColor: p.surface,
+      surfaceTintColor: Colors.transparent,
+      checkmarkColor: p.primary,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      labelPadding: const EdgeInsets.symmetric(horizontal: 4),
       labelStyle: ts(size: 12),
       secondaryLabelStyle: ts(size: 12, color: p.primary),
-      side: BorderSide(color: p.border),
+      side: WidgetStateBorderSide.resolveWith((states) {
+        if (states.contains(WidgetState.selected) ||
+            states.contains(WidgetState.focused)) {
+          return BorderSide(color: p.primary);
+        }
+        return BorderSide(color: p.border);
+      }),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm),
       ),
@@ -885,6 +914,7 @@ ThemeData _createVexumiTheme({
       color: p.surfaceElevated,
       surfaceTintColor: Colors.transparent,
       elevation: 8,
+      menuPadding: const EdgeInsets.symmetric(vertical: 6),
       textStyle: ts(size: 13),
       labelTextStyle: WidgetStatePropertyAll(ts(size: 13)),
       shape: RoundedRectangleBorder(

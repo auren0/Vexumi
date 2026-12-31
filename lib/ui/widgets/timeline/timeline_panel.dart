@@ -21,6 +21,7 @@ import '../../../native/window_drop_service.dart';
 import '../../../state/playback_provider.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
+import '../common/vexumi_controls.dart';
 import '../common/vexumi_menu_item.dart';
 import '../dialogs/vertical_video_studio.dart';
 import 'graph_editor_panel.dart';
@@ -2689,46 +2690,36 @@ class _TimelineToolbar extends StatelessWidget {
   }) {
     final c = VexumiColors.of(context);
     final active = editTool == tool;
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(5),
-        onTap: () => onSelectEditTool(tool),
-        child: Container(
-          padding: EdgeInsets.symmetric(
-            horizontal: showLabel ? 7 : 5,
-            vertical: 4,
+    return VexumiSelectablePill(
+      selected: active,
+      onTap: () => onSelectEditTool(tool),
+      tooltip: tooltip,
+      borderRadius: 6,
+      unselectedBorderColor: Colors.transparent,
+      padding: EdgeInsets.symmetric(
+        horizontal: showLabel ? 8 : 6,
+        vertical: 5,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            icon,
+            size: 14,
+            color: active ? c.primary : c.textSecondary,
           ),
-          decoration: BoxDecoration(
-            color: active ? c.primaryMuted : Colors.transparent,
-            borderRadius: BorderRadius.circular(5),
-            border: Border.all(
-              color: active ? c.primary : Colors.transparent,
-              width: 1,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                icon,
-                size: 14,
+          if (showLabel) ...[
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
                 color: active ? c.primary : c.textSecondary,
               ),
-              if (showLabel) ...[
-                const SizedBox(width: 4),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                    color: active ? c.primary : c.textSecondary,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -3183,19 +3174,20 @@ class _MiniTrackBtn extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = VexumiColors.of(context);
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(4),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(3),
-          child: Icon(
-            icon,
-            size: 14,
-            color: active ? c.warning : c.textMuted,
-          ),
-        ),
+    return VexumiSelectablePill(
+      selected: active,
+      onTap: onTap,
+      tooltip: tooltip,
+      outlined: false,
+      borderRadius: 5,
+      selectedColor: c.warning.withValues(alpha: 0.16),
+      selectedHoverColor: c.warning.withValues(alpha: 0.24),
+      selectedPressedColor: c.warning.withValues(alpha: 0.32),
+      padding: const EdgeInsets.all(4),
+      child: Icon(
+        icon,
+        size: 14,
+        color: active ? c.warning : c.textMuted,
       ),
     );
   }

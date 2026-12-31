@@ -12,6 +12,7 @@ import '../../../integrations/publish_queue.dart';
 import '../../../integrations/publish_scheduler.dart';
 import '../../../integrations/publish_time_zones.dart';
 import '../../../state/settings_provider.dart';
+import '../common/compact_switch_tile.dart';
 
 String publishDestinationName(PublishDestination d, bool isRu) => switch (d) {
   PublishDestination.youtubeVideo => 'YouTube',
@@ -1054,11 +1055,13 @@ class _PublishQueueDialogState extends ConsumerState<PublishQueueDialog> {
           ),
         for (final job in active) _jobTile(job, readOnly),
         if (finished.isNotEmpty)
-          SwitchListTile(
-            value: _showFinished,
-            onChanged: (value) => setState(() => _showFinished = value),
-            title: Text(
-              _tr(
+          Padding(
+            padding: const EdgeInsets.only(top: 6, bottom: 4),
+            child: CompactSwitchTile(
+              value: _showFinished,
+              onChanged: (value) => setState(() => _showFinished = value),
+              outlined: false,
+              title: _tr(
                 'Show finished (${finished.length})',
                 'Показать завершённые (${finished.length})',
               ),
@@ -1110,25 +1113,38 @@ class _PublishQueueDialogState extends ConsumerState<PublishQueueDialog> {
       publishJobStateName(job.state, _isRu),
       if (job.attention != null) publishAttentionName(job.attention!, _isRu),
     ].join(', ');
-    final body = InkWell(
-      onTap: movable ? () => _reschedule(job) : null,
-      borderRadius: BorderRadius.circular(4),
-      child: Container(
-        width: wide ? double.infinity : null,
-        margin: const EdgeInsets.only(bottom: 2),
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-        decoration: BoxDecoration(
-          color: job.state == PublishJobState.needsAttention
-              ? colors.danger.withValues(alpha: .18)
-              : colors.primaryMuted,
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall
-              ?.copyWith(color: colors.textPrimary),
+    final isAttention = job.state == PublishJobState.needsAttention;
+    final body = Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Material(
+        color: isAttention
+            ? colors.danger.withValues(alpha: .18)
+            : colors.primaryMuted,
+        borderRadius: BorderRadius.circular(5),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: movable ? () => _reschedule(job) : null,
+          borderRadius: BorderRadius.circular(5),
+          hoverColor: isAttention
+              ? colors.danger.withValues(alpha: .26)
+              : colors.selectedMutedHoverOverlay,
+          highlightColor: isAttention
+              ? colors.danger.withValues(alpha: .34)
+              : colors.selectedMutedPressedOverlay,
+          focusColor: colors.focusOverlay,
+          child: SizedBox(
+            width: wide ? double.infinity : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colors.textPrimary),
+              ),
+            ),
+          ),
         ),
       ),
     );

@@ -209,14 +209,10 @@ class AppStrings {
       isRu ? 'Шрифт интерфейса' : 'Interface Typography';
   String get fontFamilySetting =>
       isRu ? 'Семейство шрифтов' : 'Font Family';
-  String get fontSystemName => isRu ? 'System (Системный)' : 'System Default';
-  String get fontSystemDesc => isRu
-      ? 'Стандартный системный шрифт платформы (по умолчанию)'
-      : 'Standard platform system font (default)';
   String get fontGoogleSansName => 'Google Sans';
   String get fontGoogleSansDesc => isRu
-      ? 'Современный геометрический гротеск с отличной читаемостью'
-      : 'Modern geometric sans-serif with clean legibility';
+      ? 'Современный геометрический гротеск с отличной читаемостью (по умолчанию)'
+      : 'Modern geometric sans-serif with clean legibility (default)';
   String get fontJetBrainsMonoName => 'JetBrains Mono';
   String get fontJetBrainsMonoDesc => isRu
       ? 'Моноширинный технический шрифт для точного таймкода и параметров'

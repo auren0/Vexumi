@@ -89,9 +89,9 @@ void main() {
       tester.element(find.byType(VexumiApp)),
     );
 
-    // Verify defaults: Dark theme & System font & MainMenuScreen open
+    // Verify defaults: Dark theme & Google Sans font & MainMenuScreen open
     expect(container.read(settingsProvider).themeMode, AppThemeMode.dark);
-    expect(container.read(settingsProvider).fontFamily, AppFontFamily.system);
+    expect(container.read(settingsProvider).fontFamily, AppFontFamily.googleSans);
     expect(find.byType(MainMenuScreen), findsOneWidget);
     expect(find.byType(EditorWorkspace), findsNothing);
 
@@ -376,10 +376,10 @@ void main() {
     expect(find.byType(SettingsView), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // Scroll SettingsView so _AiSettingsSection SwitchListTile and _PlatformOAuthBox build
+    // Scroll SettingsView so _AiSettingsSection CompactSwitchTile and _PlatformOAuthBox build
     await tester.drag(find.byType(ListView).first, const Offset(0, -600));
     await tester.pumpAndSettle();
-    expect(find.byType(SwitchListTile), findsWidgets);
+    expect(find.byType(CompactSwitchTile), findsWidgets);
     expect(tester.takeException(), isNull);
 
     // Verify across Dark, Light, and OLED themes

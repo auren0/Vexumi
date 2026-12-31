@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/theme/vexumi_theme.dart';
 import '../../../domain/models/effects.dart';
+import '../common/vexumi_controls.dart';
 import 'graph_editor_panel.dart';
 
 /// Changed properties of one key; `null` means unchanged.
@@ -257,11 +258,14 @@ class _KeyRowState extends State<_KeyRow> {
           child: MergeSemantics(
             child: Semantics(
               label: '$label, $number',
-              child: DropdownButton<T>(
-                key: ValueKey('graph_row_${name}_${k.id}'),
+              child: VexumiDropdown<T>(
+                dropdownKey: ValueKey('graph_row_${name}_${k.id}'),
                 value: value,
+                height: 30,
                 isDense: true,
                 isExpanded: true,
+                borderRadius: VexumiSpacing.radiusSm,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
                 style: style,
                 hint: Text(s.noMode, style: style),
                 items: [

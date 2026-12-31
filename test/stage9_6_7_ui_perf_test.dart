@@ -111,7 +111,7 @@ void main() {
   });
 
   testWidgets(
-    'timecode width is constant across 10,000 values and all 3 fonts; transport buttons shift 0 px',
+    'timecode width is constant across 10,000 values and all app fonts; transport buttons shift 0 px',
     (tester) async {
       tester.view.devicePixelRatio = 1.0;
       tester.view.physicalSize = const Size(1280, 720);
@@ -307,7 +307,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(appBuilds, buildsBefore + 1);
 
-      settings.setFontFamily(AppFontFamily.googleSans);
+      settings.setFontFamily(AppFontFamily.jetbrainsMono);
       await tester.pumpAndSettle();
       expect(appBuilds, buildsBefore + 2);
 
