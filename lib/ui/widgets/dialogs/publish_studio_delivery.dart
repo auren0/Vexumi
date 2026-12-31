@@ -214,7 +214,7 @@ extension _PublishStudioDelivery on _PublishingCenterDialogState {
                           'Длительность неизвестна или превышает лимит аккаунта.',
                         ),
                       ),
-                    DropdownButton<String>(
+                    VexumiDropdown<String>(
                       isExpanded: true,
                       value: privacy,
                       hint: Text(
@@ -495,6 +495,9 @@ extension _PublishStudioDelivery on _PublishingCenterDialogState {
           child: DropdownButton<bool>(
             value: value,
             isExpanded: true,
+            isDense: true,
+            borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
+            focusColor: Colors.transparent,
             hint: Text(_tr('Choose an answer', 'Выберите ответ')),
             onChanged: change,
             items: [

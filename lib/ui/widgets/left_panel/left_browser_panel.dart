@@ -13,6 +13,7 @@ import '../../../native/window_drop_service.dart';
 import '../../../state/playback_provider.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
+import '../common/vexumi_controls.dart';
 import '../common/vexumi_menu_item.dart';
 
 enum _LeftTab { media, text, effects, transitions }
@@ -237,7 +238,10 @@ class _LeftBrowserPanelState extends ConsumerState<LeftBrowserPanel> {
                   style: FilledButton.styleFrom(
                     backgroundColor: c.primary,
                     foregroundColor: c.onPrimary,
-                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 10,
+                    ),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(8),
                     ),
@@ -597,32 +601,21 @@ class _FilterChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = VexumiColors.of(context);
-    return Material(
-      color: selected ? c.primary : c.surfaceElevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: selected ? c.primary : c.borderSubtle,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        hoverColor: selected ? c.selectedHoverOverlay : c.hoverOverlay,
-        highlightColor: selected ? c.selectedPressedOverlay : c.pressedOverlay,
-        splashColor: selected ? c.selectedPressedOverlay : c.primaryMuted,
-        focusColor: c.focusOverlay,
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              color: selected ? c.onPrimary : c.textSecondary,
-            ),
-          ),
+    return VexumiSelectablePill(
+      selected: selected,
+      onTap: onTap,
+      borderRadius: 14,
+      selectedColor: c.primary,
+      unselectedColor: c.surfaceElevated,
+      selectedHoverColor: c.selectedHoverOverlay,
+      selectedPressedColor: c.selectedPressedOverlay,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: selected ? c.onPrimary : c.textSecondary,
         ),
       ),
     );
@@ -756,6 +749,7 @@ class _MediaAssetTile extends StatelessWidget {
                       borderRadius: BorderRadius.circular(4),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
+                        borderRadius: BorderRadius.circular(4),
                         onTap: (hasProxy || isGeneratingProxy)
                             ? null
                             : onGenerateProxy,
@@ -794,6 +788,7 @@ class _MediaAssetTile extends StatelessWidget {
                     borderRadius: BorderRadius.circular(6),
                     clipBehavior: Clip.antiAlias,
                     child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
                       hoverColor: c.selectedHoverOverlay,
                       highlightColor: c.selectedPressedOverlay,
                       onTap: asset.isMissing ? onRelink : onAdd,
@@ -836,7 +831,11 @@ class _MediaAssetTile extends StatelessWidget {
       return GestureDetector(
         onSecondaryTapUp: (d) =>
             _showAssetContextMenu(context, d.globalPosition),
-        child: InkWell(onTap: onRelink, child: card),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: onRelink,
+          child: card,
+        ),
       );
     }
 

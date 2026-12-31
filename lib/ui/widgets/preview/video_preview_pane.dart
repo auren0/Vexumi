@@ -13,6 +13,7 @@ import '../../../state/playback_provider.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
 import '../common/audio_volume_control.dart';
+import '../common/vexumi_controls.dart';
 
 class VideoPreviewPane extends ConsumerStatefulWidget {
   const VideoPreviewPane({super.key});
@@ -509,11 +510,10 @@ class _TransportBar extends StatelessWidget {
                     size: compact ? 18 : 20),
                 onPressed: onStepBack,
               ),
-              Container(
-                decoration: BoxDecoration(
-                  color: c.primary,
-                  borderRadius: BorderRadius.circular(20),
-                ),
+              Material(
+                color: c.primary,
+                shape: const CircleBorder(),
+                clipBehavior: Clip.antiAlias,
                 child: IconButton(
                   constraints: BoxConstraints.tightFor(
                     width: compact ? 30 : 34,
@@ -521,10 +521,11 @@ class _TransportBar extends StatelessWidget {
                   ),
                   padding: EdgeInsets.zero,
                   style: IconButton.styleFrom(
+                    shape: const CircleBorder(),
                     foregroundColor: c.onPrimary,
-                    hoverColor: c.onPrimary.withValues(alpha: 0.16),
-                    highlightColor: c.onPrimary.withValues(alpha: 0.26),
-                    overlayColor: c.onPrimary.withValues(alpha: 0.16),
+                    hoverColor: c.selectedHoverOverlay,
+                    highlightColor: c.selectedPressedOverlay,
+                    overlayColor: c.selectedHoverOverlay,
                   ),
                   tooltip: 'Play / Pause (Space)',
                   icon: Icon(
@@ -556,30 +557,31 @@ class _TransportBar extends StatelessWidget {
               _MonitorVolumeButton(compact: compact, strings: strings),
             ];
 
-            final qualityDropdown = DropdownButtonHideUnderline(
-              child: DropdownButton<PreviewQuality>(
-                value: quality,
-                isDense: compact,
-                dropdownColor: c.surfaceElevated,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      fontSize: 12,
-                      color: c.textSecondary,
-                    ),
-                selectedItemBuilder: compact
-                    ? (_) => PreviewQuality.values
-                        .map((q) => Center(child: Text(q.label)))
-                        .toList()
-                    : null,
-                items: PreviewQuality.values
-                    .map((q) => DropdownMenuItem(
-                          value: q,
-                          child: Text('${strings.previewQuality}: ${q.label}'),
-                        ))
-                    .toList(),
-                onChanged: (q) {
-                  if (q != null) onQualityChanged(q);
-                },
-              ),
+            final qualityDropdown = VexumiDropdown<PreviewQuality>(
+              value: quality,
+              outlined: false,
+              height: compact ? 30 : 32,
+              isDense: true,
+              borderRadius: VexumiSpacing.radiusSm,
+              padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 8),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    fontSize: 12,
+                    color: c.textSecondary,
+                  ),
+              selectedItemBuilder: compact
+                  ? (_) => PreviewQuality.values
+                      .map((q) => Center(child: Text(q.label)))
+                      .toList()
+                  : null,
+              items: PreviewQuality.values
+                  .map((q) => DropdownMenuItem(
+                        value: q,
+                        child: Text('${strings.previewQuality}: ${q.label}'),
+                      ))
+                  .toList(),
+              onChanged: (q) {
+                if (q != null) onQualityChanged(q);
+              },
             );
 
             final fullscreenButton = IconButton(

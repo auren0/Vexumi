@@ -11,6 +11,7 @@ import '../../data/sqlite_cache_service.dart';
 import '../../native/window_drop_service.dart';
 import '../../state/project_provider.dart';
 import '../../state/settings_provider.dart';
+import '../widgets/common/vexumi_controls.dart';
 import '../widgets/common/vexumi_menu_item.dart';
 import '../widgets/dialogs/twitch_clips_dialog.dart';
 import '../widgets/top_toolbar.dart';
@@ -665,7 +666,7 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: FilledButton.icon(
               style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 11),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
               ),
               onPressed: () => _showCreateProjectDialog(context, s),
               icon: const Icon(FluentIcons.add_20_regular, size: 18),
@@ -677,7 +678,7 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 14),
             child: OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               ),
               onPressed: () => TopToolbar.openProjectFlow(ref),
               icon: const Icon(FluentIcons.folder_open_20_regular, size: 17),
@@ -690,7 +691,7 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 14),
               child: OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 ),
                 onPressed: () {
                   showDialog(
@@ -841,7 +842,7 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
             padding: const EdgeInsets.all(14),
             child: OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               ),
               onPressed: () => ref.read(projectProvider.notifier).openEditor(),
               icon: const Icon(FluentIcons.video_20_regular, size: 17),
@@ -1027,91 +1028,53 @@ class _MainMenuScreenState extends ConsumerState<MainMenuScreen> {
                       ),
                     ),
                   ),
-                  Material(
-                    color: c.surface,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      side: BorderSide(color: c.border),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Container(
-                      height: 38,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: DropdownButtonHideUnderline(
-                        // Issue 3 fix: Inherit Theme textTheme.bodyMedium so popup items use the selected UI font
-                        child: DropdownButton<ProjectSortField>(
-                          value: _sortField,
-                          icon: Padding(
-                            padding: const EdgeInsets.only(left: 6),
-                            child: Icon(FluentIcons.arrow_sort_20_regular,
-                                size: 16, color: c.textSecondary),
-                          ),
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    fontSize: 12.5,
-                                    color: c.textPrimary,
-                                  ),
-                          dropdownColor: c.surfaceElevated,
-                          items: [
-                            DropdownMenuItem(
-                              value: ProjectSortField.modified,
-                              child: Text(s.sortByModified),
-                            ),
-                            DropdownMenuItem(
-                              value: ProjectSortField.created,
-                              child: Text(s.sortByCreated),
-                            ),
-                            DropdownMenuItem(
-                              value: ProjectSortField.name,
-                              child: Text(s.sortByName),
-                            ),
-                          ],
-                          onChanged: (val) {
-                            if (val != null) {
-                              setState(() => _sortField = val);
-                            }
-                          },
-                        ),
+                  VexumiDropdown<ProjectSortField>(
+                    value: _sortField,
+                    icon: Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: Icon(
+                        FluentIcons.arrow_sort_20_regular,
+                        size: 16,
+                        color: c.textSecondary,
                       ),
                     ),
+                    items: [
+                      DropdownMenuItem(
+                        value: ProjectSortField.modified,
+                        child: Text(s.sortByModified),
+                      ),
+                      DropdownMenuItem(
+                        value: ProjectSortField.created,
+                        child: Text(s.sortByCreated),
+                      ),
+                      DropdownMenuItem(
+                        value: ProjectSortField.name,
+                        child: Text(s.sortByName),
+                      ),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) {
+                        setState(() => _sortField = val);
+                      }
+                    },
                   ),
-                  Material(
-                    color: c.surface,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      side: BorderSide(color: c.border),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: SizedBox(
-                      height: 38,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: s.gridView,
-                            icon: Icon(
-                              _gridView
-                                  ? FluentIcons.grid_20_filled
-                                  : FluentIcons.grid_20_regular,
-                              size: 18,
-                              color: _gridView ? c.primary : c.textMuted,
-                            ),
-                            onPressed: () => setState(() => _gridView = true),
-                          ),
-                          IconButton(
-                            tooltip: s.listView,
-                            icon: Icon(
-                              !_gridView
-                                  ? FluentIcons.apps_list_20_filled
-                                  : FluentIcons.apps_list_20_regular,
-                              size: 18,
-                              color: !_gridView ? c.primary : c.textMuted,
-                            ),
-                            onPressed: () => setState(() => _gridView = false),
-                          ),
-                        ],
+                  VexumiSegmentedToggle<bool>(
+                    value: _gridView,
+                    options: [
+                      VexumiSegmentOption(
+                        value: true,
+                        icon: FluentIcons.grid_20_regular,
+                        selectedIcon: FluentIcons.grid_20_filled,
+                        tooltip: s.gridView,
                       ),
-                    ),
+                      VexumiSegmentOption(
+                        value: false,
+                        icon: FluentIcons.apps_list_20_regular,
+                        selectedIcon: FluentIcons.apps_list_20_filled,
+                        tooltip: s.listView,
+                      ),
+                    ],
+                    onChanged: (isGrid) => setState(() => _gridView = isGrid),
                   ),
                 ],
               ),
@@ -1489,7 +1452,14 @@ class _SidebarFolderTile extends StatelessWidget {
                   ),
                 ),
                 PopupMenuButton<String>(
-                  padding: EdgeInsets.zero,
+                  padding: const EdgeInsets.all(6),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(28, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm),
+                    ),
+                  ),
                   icon: Icon(
                     FluentIcons.more_horizontal_16_regular,
                     size: 16,

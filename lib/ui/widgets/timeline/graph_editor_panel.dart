@@ -28,6 +28,7 @@ import '../../../domain/models/effects.dart';
 import '../../../state/playback_provider.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
+import '../common/vexumi_controls.dart';
 import '../common/vexumi_menu_item.dart';
 import 'graph_key_table.dart';
 
@@ -285,52 +286,40 @@ class TimelineModeSwitch extends StatelessWidget {
     final c = VexumiColors.of(context);
     Widget chip(bool graph, IconData icon, String label, String tip) {
       final active = graph == graphMode;
-      return MergeSemantics(
-        child: Semantics(
-          button: true,
-          selected: active,
-          label: label,
-          child: Tooltip(
-            message: tip,
-            child: InkWell(
-              key: ValueKey(
-                  graph ? 'timeline_mode_graph' : 'timeline_mode_edit'),
-              borderRadius: BorderRadius.circular(5),
-              onTap: active ? null : () => onChanged(graph),
-              child: ExcludeSemantics(
-                child: Container(
-                  padding: EdgeInsets.symmetric(
-                      horizontal: compact ? 6 : 7, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: active ? c.primaryMuted : Colors.transparent,
-                    borderRadius: BorderRadius.circular(5),
-                    border: Border.all(
-                        color: active ? c.primary : c.borderSubtle, width: 1),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(icon,
-                          size: 14,
-                          color: active ? c.primary : c.textSecondary),
-                      if (!compact) ...[
-                        const SizedBox(width: 4),
-                        Text(
-                          label,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight:
-                                active ? FontWeight.w700 : FontWeight.w500,
-                            color: active ? c.primary : c.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
+      return VexumiSelectablePill(
+        selected: active,
+        onTap: active ? null : () => onChanged(graph),
+        inkWellKey: ValueKey(
+          graph ? 'timeline_mode_graph' : 'timeline_mode_edit',
+        ),
+        borderRadius: 6,
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 6 : 8,
+          vertical: 4,
+        ),
+        tooltip: tip,
+        semanticLabel: label,
+        excludeChildSemantics: true,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14,
+              color: active ? c.primary : c.textSecondary,
+            ),
+            if (!compact) ...[
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  color: active ? c.primary : c.textSecondary,
                 ),
               ),
-            ),
-          ),
+            ],
+          ],
         ),
       );
     }
@@ -2338,47 +2327,54 @@ class _ParamRow extends StatelessWidget {
         selected: selected,
         label: label,
         value: '$keyCount',
-        child: InkWell(
-          onTap: onTap,
-          child: ExcludeSemantics(
-            child: Container(
-              height: 26,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              decoration: BoxDecoration(
-                color: selected ? c.primaryMuted : Colors.transparent,
-                border: Border(
-                  left: BorderSide(
-                      color: selected ? c.primary : Colors.transparent,
-                      width: 3),
-                ),
-              ),
-              child: Row(
-                children: [
-                  _MarkerGlyph(shape: shape, color: color),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight:
-                            selected ? FontWeight.w700 : FontWeight.w500,
-                        color: selected ? c.textPrimary : c.textSecondary,
-                      ),
-                    ),
+        child: Material(
+          color: selected ? c.primaryMuted : Colors.transparent,
+          child: InkWell(
+            hoverColor: selected ? c.selectedMutedHoverOverlay : c.hoverOverlay,
+            highlightColor: selected
+                ? c.selectedMutedPressedOverlay
+                : c.pressedOverlay,
+            focusColor: c.focusOverlay,
+            onTap: onTap,
+            child: ExcludeSemantics(
+              child: Container(
+                height: 26,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                decoration: BoxDecoration(
+                  border: Border(
+                    left: BorderSide(
+                        color: selected ? c.primary : Colors.transparent,
+                        width: 3),
                   ),
-                  if (keyCount > 0 && !compact)
-                    Text(
-                      '$keyCount',
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        color: active ? c.primary : c.textMuted,
-                        fontWeight: FontWeight.w600,
+                ),
+                child: Row(
+                  children: [
+                    _MarkerGlyph(shape: shape, color: color),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                          color: selected ? c.textPrimary : c.textSecondary,
+                        ),
                       ),
                     ),
-                ],
+                    if (keyCount > 0 && !compact)
+                      Text(
+                        '$keyCount',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: active ? c.primary : c.textMuted,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -2430,39 +2426,23 @@ class _GraphToolbar extends StatelessWidget {
     final modes = {for (final k in keys) k.tangentMode};
     Widget chip(String key, String label, bool active, VoidCallback? onTap) {
       return Padding(
-        padding: const EdgeInsets.only(right: 3),
-        child: MergeSemantics(
-          child: Semantics(
-            button: true,
-            selected: active,
-            enabled: onTap != null,
-            label: label,
-            child: InkWell(
-              key: ValueKey(key),
-              borderRadius: BorderRadius.circular(4),
-              onTap: onTap,
-              child: ExcludeSemantics(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: active ? c.primaryMuted : Colors.transparent,
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(
-                        color: active ? c.primary : c.borderSubtle, width: 1),
-                  ),
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                      color: onTap == null
-                          ? c.textMuted
-                          : (active ? c.primary : c.textSecondary),
-                    ),
-                  ),
-                ),
-              ),
+        padding: const EdgeInsets.only(right: 4),
+        child: VexumiSelectablePill(
+          selected: active,
+          onTap: onTap,
+          inkWellKey: ValueKey(key),
+          borderRadius: 5,
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+          semanticLabel: label,
+          excludeChildSemantics: true,
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+              color: onTap == null
+                  ? c.textMuted
+                  : (active ? c.primary : c.textSecondary),
             ),
           ),
         ),

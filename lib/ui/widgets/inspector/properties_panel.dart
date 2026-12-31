@@ -13,6 +13,7 @@ import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
 import '../common/compact_switch_tile.dart';
 import '../common/property_slider.dart';
+import '../common/vexumi_controls.dart';
 
 class PropertiesPanel extends ConsumerStatefulWidget {
   const PropertiesPanel({super.key});
@@ -1075,35 +1076,24 @@ class _KeyframedSliderRow extends StatelessWidget {
                       // Bezier converts the preset to exact handles, so the
                       // curve does not jump (setKeyframeInterpolation).
                       for (final interp in KeyframeInterpolation.values)
-                        InkWell(
-                          borderRadius: BorderRadius.circular(4),
+                        VexumiSelectablePill(
+                          selected: activeKf.interpolation == interp,
                           onTap: () => onSelectInterpolation(interp),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 5, vertical: 1.5),
-                            decoration: BoxDecoration(
+                          borderRadius: 5,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            _interpShortLabel(interp),
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              fontWeight: activeKf.interpolation == interp
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
                               color: activeKf.interpolation == interp
-                                  ? c.primaryMuted
-                                  : Colors.transparent,
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(
-                                color: activeKf.interpolation == interp
-                                    ? c.primary
-                                    : c.borderSubtle,
-                                width: 1,
-                              ),
-                            ),
-                            child: Text(
-                              _interpShortLabel(interp),
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: activeKf.interpolation == interp
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                                color: activeKf.interpolation == interp
-                                    ? c.primary
-                                    : c.textSecondary,
-                              ),
+                                  ? c.primary
+                                  : c.textSecondary,
                             ),
                           ),
                         ),

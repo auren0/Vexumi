@@ -244,11 +244,26 @@ class _VexumiAiPanelState extends ConsumerState<VexumiAiPanel> {
                       style: TextStyle(fontSize: 11, color: c.textPrimary),
                     ),
                   ),
-                  InkWell(
-                    onTap: () =>
-                        ref.read(vexumiAiProvider.notifier).clearNotice(),
-                    child: Icon(FluentIcons.dismiss_16_regular,
-                        size: 15, color: c.textSecondary),
+                  Material(
+                    color: Colors.transparent,
+                    borderRadius: BorderRadius.circular(6),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      hoverColor: c.hoverOverlay,
+                      highlightColor: c.pressedOverlay,
+                      focusColor: c.focusOverlay,
+                      onTap: () =>
+                          ref.read(vexumiAiProvider.notifier).clearNotice(),
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Icon(
+                          FluentIcons.dismiss_16_regular,
+                          size: 15,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),

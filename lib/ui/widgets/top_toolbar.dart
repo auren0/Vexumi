@@ -9,6 +9,7 @@ import '../../../core/theme/vexumi_theme.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
 import '../shell/settings_screen.dart';
+import 'common/vexumi_controls.dart';
 import 'common/vexumi_menu_item.dart';
 import 'dialogs/export_dialog.dart';
 import 'dialogs/project_settings_dialog.dart';
@@ -402,58 +403,38 @@ class TopToolbar extends ConsumerWidget {
             if (showAiButton && !settings.aiDisabled)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 3),
-                child: Tooltip(
-                  message: s.vexumiAiTitle,
-                  child: Material(
-                    color: settings.showAiPanel
-                        ? c.primaryMuted
-                        : Colors.transparent,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      side: BorderSide(
-                        color:
-                            settings.showAiPanel ? c.primary : c.borderSubtle,
+                child: VexumiSelectablePill(
+                  selected: settings.showAiPanel,
+                  tooltip: s.vexumiAiTitle,
+                  borderRadius: 6,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 5,
+                  ),
+                  onTap: () =>
+                      ref.read(settingsProvider.notifier).toggleAiPanel(),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        FluentIcons.sparkle_16_filled,
+                        size: 14,
+                        color: settings.showAiPanel
+                            ? c.primary
+                            : c.textSecondary,
                       ),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      hoverColor: settings.showAiPanel
-                          ? c.selectedMutedHoverOverlay
-                          : c.hoverOverlay,
-                      highlightColor: settings.showAiPanel
-                          ? c.selectedMutedPressedOverlay
-                          : c.pressedOverlay,
-                      onTap: () =>
-                          ref.read(settingsProvider.notifier).toggleAiPanel(),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              FluentIcons.sparkle_16_filled,
-                              size: 14,
-                              color: settings.showAiPanel
-                                  ? c.primary
-                                  : c.textSecondary,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              'Vexumi AI',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: settings.showAiPanel
-                                    ? c.primary
-                                    : c.textSecondary,
-                              ),
-                            ),
-                          ],
+                      const SizedBox(width: 5),
+                      Text(
+                        'Vexumi AI',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: settings.showAiPanel
+                              ? c.primary
+                              : c.textSecondary,
                         ),
                       ),
-                    ),
+                    ],
                   ),
                 ),
               ),
@@ -485,55 +466,34 @@ class TopToolbar extends ConsumerWidget {
             if (showUtilityIcons)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 3),
-                child: Tooltip(
-                  message: s.proxyMode,
-                  child: Material(
-                    color: settings.useProxyPlayback
-                        ? c.primaryMuted
-                        : Colors.transparent,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(6),
-                      side: BorderSide(
-                        color: settings.useProxyPlayback
-                            ? c.primary
-                            : c.borderSubtle,
-                      ),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      hoverColor: settings.useProxyPlayback
-                          ? c.selectedMutedHoverOverlay
-                          : c.hoverOverlay,
-                      highlightColor: settings.useProxyPlayback
-                          ? c.selectedMutedPressedOverlay
-                          : c.pressedOverlay,
-                      onTap: () async {
-                        ref
-                            .read(settingsProvider.notifier)
-                            .toggleProxyPlayback();
-                        final nextUse =
-                            ref.read(settingsProvider).useProxyPlayback;
-                        final projN = ref.read(projectProvider.notifier);
-                        projN.resyncEngine();
-                        if (nextUse) {
-                          await projN.generateMissingProxies();
-                        }
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 7, vertical: 4),
-                        child: Text(
-                          'PXY',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            color: settings.useProxyPlayback
-                                ? c.primary
-                                : c.textMuted,
-                          ),
-                        ),
-                      ),
+                child: VexumiSelectablePill(
+                  selected: settings.useProxyPlayback,
+                  tooltip: s.proxyMode,
+                  borderRadius: 6,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 5,
+                  ),
+                  onTap: () async {
+                    ref
+                        .read(settingsProvider.notifier)
+                        .toggleProxyPlayback();
+                    final nextUse =
+                        ref.read(settingsProvider).useProxyPlayback;
+                    final projN = ref.read(projectProvider.notifier);
+                    projN.resyncEngine();
+                    if (nextUse) {
+                      await projN.generateMissingProxies();
+                    }
+                  },
+                  child: Text(
+                    'PXY',
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      color: settings.useProxyPlayback
+                          ? c.primary
+                          : c.textMuted,
                     ),
                   ),
                 ),

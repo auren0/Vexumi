@@ -13,6 +13,7 @@ import '../../../domain/models/project.dart';
 import '../../../state/export_provider.dart';
 import '../../../state/project_provider.dart';
 import '../../../state/settings_provider.dart';
+import '../common/vexumi_controls.dart';
 
 class PublishExportSelection {
   const PublishExportSelection(this.path);
@@ -213,8 +214,9 @@ class _ExportDialogState extends ConsumerState<ExportDialog> {
               children: [
                 Text('${s.bitrate}: $_bitrateKbps kbps',
                     style: const TextStyle(fontSize: 12)),
+                const SizedBox(width: 12),
                 Expanded(
-                  child: DropdownButton<int>(
+                  child: VexumiDropdown<int>(
                     isExpanded: true,
                     value: _bitrateKbps,
                     items: [

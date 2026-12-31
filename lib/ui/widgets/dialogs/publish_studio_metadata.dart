@@ -360,6 +360,8 @@ extension _PublishStudioMetadata on _PublishingCenterDialogState {
               value: options.containsKey(value) ? value : '',
               isExpanded: true,
               isDense: true,
+              borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
+              focusColor: Colors.transparent,
               onChanged: busy ? null : (text) => _update(field, text),
               items: [
                 for (final option in options.entries)

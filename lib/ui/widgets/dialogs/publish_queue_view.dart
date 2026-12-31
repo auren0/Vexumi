@@ -1113,25 +1113,38 @@ class _PublishQueueDialogState extends ConsumerState<PublishQueueDialog> {
       publishJobStateName(job.state, _isRu),
       if (job.attention != null) publishAttentionName(job.attention!, _isRu),
     ].join(', ');
-    final body = InkWell(
-      onTap: movable ? () => _reschedule(job) : null,
-      borderRadius: BorderRadius.circular(4),
-      child: Container(
-        width: wide ? double.infinity : null,
-        margin: const EdgeInsets.only(bottom: 2),
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-        decoration: BoxDecoration(
-          color: job.state == PublishJobState.needsAttention
-              ? colors.danger.withValues(alpha: .18)
-              : colors.primaryMuted,
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall
-              ?.copyWith(color: colors.textPrimary),
+    final isAttention = job.state == PublishJobState.needsAttention;
+    final body = Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Material(
+        color: isAttention
+            ? colors.danger.withValues(alpha: .18)
+            : colors.primaryMuted,
+        borderRadius: BorderRadius.circular(5),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: movable ? () => _reschedule(job) : null,
+          borderRadius: BorderRadius.circular(5),
+          hoverColor: isAttention
+              ? colors.danger.withValues(alpha: .26)
+              : colors.selectedMutedHoverOverlay,
+          highlightColor: isAttention
+              ? colors.danger.withValues(alpha: .34)
+              : colors.selectedMutedPressedOverlay,
+          focusColor: colors.focusOverlay,
+          child: SizedBox(
+            width: wide ? double.infinity : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colors.textPrimary),
+              ),
+            ),
+          ),
         ),
       ),
     );
