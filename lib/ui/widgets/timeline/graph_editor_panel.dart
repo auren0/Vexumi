@@ -1506,6 +1506,7 @@ class GraphEditorPanelState extends ConsumerState<GraphEditorPanel> {
     if (d == null) return;
     switch (d.kind) {
       case _DragKind.scrub:
+        ref.read(playbackProvider.notifier).flushPendingSeek();
         break;
       case _DragKind.box:
         final rect = Rect.fromPoints(d.down, d.current);

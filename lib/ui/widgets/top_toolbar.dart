@@ -66,7 +66,17 @@ class TopToolbar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final projState = ref.watch(projectProvider.select(
         ref.read(projectProvider.notifier).settledState));
-    final settings = ref.watch(settingsProvider);
+    final settings = ref.watch(settingsProvider.select(
+      (s) => (
+        language: s.language,
+        autosaveEnabled: s.autosaveEnabled,
+        aiDisabled: s.aiDisabled,
+        showAiPanel: s.showAiPanel,
+        snapEnabled: s.snapEnabled,
+        useProxyPlayback: s.useProxyPlayback,
+        showProfiler: s.showProfiler,
+      ),
+    ));
     final s = AppStrings(settings.language);
     final proj = projState.project;
     final autosave = !settings.autosaveEnabled ? s.autosaveOff
@@ -93,6 +103,7 @@ class TopToolbar extends ConsumerWidget {
 
     return Material(
       color: c.surface,
+      animationDuration: Duration.zero,
       child: Container(
         height: 48,
         padding: const EdgeInsets.symmetric(horizontal: 10),

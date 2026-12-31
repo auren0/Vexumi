@@ -93,7 +93,7 @@ class _ExportDialogState extends ConsumerState<ExportDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final lang = ref.watch(settingsProvider).language;
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
     final s = AppStrings(lang);
     final exportState = ref.watch(exportProvider);
     final hasClips = (widget.project ?? ref.watch(projectProvider).project)

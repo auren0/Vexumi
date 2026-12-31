@@ -107,6 +107,12 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
     }
 
     if (key == LogicalKeyboardKey.escape &&
+        ref.read(projectProvider.notifier).isPreviewDragActive) {
+      ref.read(projectProvider.notifier).cancelPreviewDrag();
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.escape &&
         ref.read(playbackProvider).isFullscreen) {
       ref.read(playbackProvider.notifier).toggleFullscreen();
       return KeyEventResult.handled;
@@ -131,14 +137,23 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
       return KeyEventResult.handled;
     }
     if (isCtrl && isShift && key == LogicalKeyboardKey.keyZ) {
+      if (ref.read(projectProvider.notifier).isPreviewDragActive) {
+        return KeyEventResult.handled;
+      }
       ref.read(projectProvider.notifier).redo();
       return KeyEventResult.handled;
     }
     if (isCtrl && key == LogicalKeyboardKey.keyZ) {
+      if (ref.read(projectProvider.notifier).isPreviewDragActive) {
+        return KeyEventResult.handled;
+      }
       ref.read(projectProvider.notifier).undo();
       return KeyEventResult.handled;
     }
     if (isCtrl && key == LogicalKeyboardKey.keyY) {
+      if (ref.read(projectProvider.notifier).isPreviewDragActive) {
+        return KeyEventResult.handled;
+      }
       ref.read(projectProvider.notifier).redo();
       return KeyEventResult.handled;
     }
@@ -266,9 +281,16 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
   Widget build(BuildContext context) {
     final isFullscreen =
         ref.watch(playbackProvider.select((s) => s.isFullscreen));
-    final settings = ref.watch(settingsProvider);
-    final s = AppStrings(settings.language);
-    final c = VexumiColors.of(context);
+    final layout = ref.watch(settingsProvider.select(
+      (s) => (
+        language: s.language,
+        leftPanelWidth: s.leftPanelWidth,
+        rightPanelWidth: s.rightPanelWidth,
+        timelineHeight: s.timelineHeight,
+        showAiPanel: s.showAiPanel,
+      ),
+    ));
+    final s = AppStrings(layout.language);
 
     ref.listen<String?>(
       projectProvider.select((state) => state.errorBanner),
@@ -287,26 +309,38 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
       autofocus: true,
       onKeyEvent: _handleKeyEvent,
       child: Scaffold(
-        backgroundColor: c.background,
-        body: SafeArea(
-          child: LayoutBuilder(
+        body: _InstantDefaultTextStyle(
+          child: SafeArea(
+            child: LayoutBuilder(
             builder: (ctx, constraints) {
               if (isFullscreen) {
                 return const VideoPreviewPane();
               }
               final isCompact = constraints.maxWidth < 900;
               return isCompact
-                  ? _buildMobileTouchLayout(constraints, s, c)
-                  : _buildDesktopLayout(constraints, settings);
+                  ? _buildMobileTouchLayout(constraints, s)
+                  : _buildDesktopLayout(
+                      constraints,
+                      leftPanelWidth: layout.leftPanelWidth,
+                      rightPanelWidth: layout.rightPanelWidth,
+                      timelineHeight: layout.timelineHeight,
+                      showAiPanel: layout.showAiPanel,
+                    );
             },
           ),
+        ),
         ),
       ),
     );
   }
 
   Widget _buildDesktopLayout(
-      BoxConstraints constraints, SettingsState settings) {
+    BoxConstraints constraints, {
+    required double leftPanelWidth,
+    required double rightPanelWidth,
+    required double timelineHeight,
+    required bool showAiPanel,
+  }) {
     const minLeftW = 200.0;
     const minRightW = 220.0;
     const minCenterW = 240.0;
@@ -324,8 +358,7 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
           ),
         )
         .toDouble();
-    final timelineH =
-        settings.timelineHeight.clamp(minTimelineH, maxTimelineH);
+    final timelineH = timelineHeight.clamp(minTimelineH, maxTimelineH);
 
     final maxTotalSideW = math.max(
       minLeftW + minRightW,
@@ -334,11 +367,9 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
     final maxSingleSideW =
         (constraints.maxWidth * 0.42).clamp(240.0, 500.0);
 
-    var leftW = (_liveLeftPanelWidth ??
-            settings.leftPanelWidth)
+    var leftW = (_liveLeftPanelWidth ?? leftPanelWidth)
         .clamp(minLeftW, maxSingleSideW);
-    var rightW = (_liveRightPanelWidth ??
-            settings.rightPanelWidth)
+    var rightW = (_liveRightPanelWidth ?? rightPanelWidth)
         .clamp(minRightW, maxSingleSideW);
 
     if (leftW + rightW > maxTotalSideW) {
@@ -435,7 +466,7 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
                 width: rightW,
                 child: RepaintBoundary(
                   child: _RightWorkspacePanel(
-                    showAi: settings.showAiPanel,
+                    showAi: showAiPanel,
                     onSelectTab: (showAi) =>
                         settingsNotifier.setShowAiPanel(showAi),
                   ),
@@ -473,7 +504,8 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
   }
 
   Widget _buildMobileTouchLayout(
-      BoxConstraints constraints, AppStrings s, VexumiPalette c) {
+      BoxConstraints constraints, AppStrings s) {
+    final c = VexumiColors.of(context);
     final aiOff = ref.watch(settingsProvider.select((v) => v.aiDisabled));
     // The AI tab (3) is gone while AI is off.
     final bottomIndex = aiOff && _mobileBottomIndex == 3
@@ -526,6 +558,19 @@ class _EditorWorkspaceState extends ConsumerState<EditorWorkspace> {
         ),
       ],
     );
+  }
+}
+
+class _InstantDefaultTextStyle extends StatelessWidget {
+  const _InstantDefaultTextStyle({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodyMedium;
+    if (style == null) return child;
+    return DefaultTextStyle(style: style, child: child);
   }
 }
 
@@ -653,10 +698,13 @@ class _RightWorkspacePanel extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final s = AppStrings(ref.watch(settingsProvider).language);
+    final panelSettings = ref.watch(settingsProvider.select(
+      (v) => (language: v.language, aiDisabled: v.aiDisabled),
+    ));
+    final s = AppStrings(panelSettings.language);
     final c = VexumiColors.of(context);
 
-    final aiOff = ref.watch(settingsProvider.select((v) => v.aiDisabled));
+    final aiOff = panelSettings.aiDisabled;
     final showAi = this.showAi && !aiOff;
 
     return Column(

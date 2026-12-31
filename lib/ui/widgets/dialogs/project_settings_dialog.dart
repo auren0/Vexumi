@@ -49,7 +49,7 @@ class _ProjectSettingsDialogState extends ConsumerState<ProjectSettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final lang = ref.watch(settingsProvider).language;
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
     final s = AppStrings(lang);
     final c = VexumiColors.of(context);
 

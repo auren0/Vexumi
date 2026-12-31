@@ -1,5 +1,6 @@
 import 'package:fluentui_system_icons/fluentui_system_icons.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../ai/ai_models.dart';
@@ -17,428 +18,631 @@ class SettingsDialog extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = VexumiColors.of(context);
-    final s = AppStrings(ref.watch(settingsProvider).language);
+    final s = AppStrings(ref.watch(settingsProvider.select((v) => v.language)));
 
-    return Dialog(
-      backgroundColor: c.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(VexumiSpacing.radiusLg),
-        side: BorderSide(color: c.border),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 740, maxHeight: 680),
-        child: Column(
-          children: [
-            Container(
-              height: 54,
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: c.borderSubtle)),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    FluentIcons.settings_20_regular,
-                    color: c.primary,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      s.appSettings,
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: c.textPrimary,
+    return RepaintBoundary(
+      child: Dialog(
+        elevation: 0,
+        backgroundColor: Colors.transparent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 740, maxHeight: 680),
+          child: Stack(
+            children: [
+              const Positioned.fill(
+                child: RepaintBoundary(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.all(
+                        Radius.circular(VexumiSpacing.radiusLg),
                       ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Color(0x52000000),
+                          blurRadius: 24,
+                          offset: Offset(0, 10),
+                        ),
+                      ],
                     ),
                   ),
-                  IconButton(
-                    tooltip: s.close,
-                    icon: const Icon(FluentIcons.dismiss_20_regular, size: 18),
-                    onPressed: () => Navigator.of(context).pop(),
-                  ),
-                ],
+                ),
               ),
-            ),
-            const Expanded(child: SettingsView(isEmbeddedInDialog: true)),
-          ],
+              Material(
+                color: c.surface,
+                animationDuration: Duration.zero,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(VexumiSpacing.radiusLg),
+                  side: BorderSide(color: c.border),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  children: [
+                    Container(
+                      height: 54,
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      decoration: BoxDecoration(
+                        border:
+                            Border(bottom: BorderSide(color: c.borderSubtle)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            FluentIcons.settings_20_regular,
+                            color: c.primary,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              s.appSettings,
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: s.close,
+                            icon: const Icon(
+                              FluentIcons.dismiss_20_regular,
+                              size: 18,
+                            ),
+                            onPressed: () => Navigator.of(context).pop(),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Expanded(
+                      child: SettingsView(isEmbeddedInDialog: true),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class SettingsView extends ConsumerWidget {
+class SettingsView extends StatefulWidget {
   const SettingsView({super.key, this.isEmbeddedInDialog = false});
 
   final bool isEmbeddedInDialog;
 
+  static const List<Widget> _sections = <Widget>[
+    _AppearanceSettingsSection(),
+    _TypographySettingsSection(),
+    _LanguageSettingsSection(),
+    _AutosaveSettingsSection(),
+    _WorkspaceLayoutSettingsSection(),
+    _AiToggleSettingsSection(),
+    _PlatformIntegrationsSettingsSection(),
+  ];
+
+  @override
+  State<SettingsView> createState() => _SettingsViewState();
+}
+
+class _SettingsViewState extends State<SettingsView> {
+  // On first open inside the modal dialog, mount the first visible section on
+  // frame 1 and the remaining lazy sections on frame 2 so opening Settings
+  // never causes a one-off long build frame.
+  late bool _allSectionsReady;
+
+  @override
+  void initState() {
+    super.initState();
+    _allSectionsReady = !widget.isEmbeddedInDialog;
+    if (!_allSectionsReady) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _allSectionsReady) return;
+        setState(() => _allSectionsReady = true);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasHeader = !widget.isEmbeddedInDialog;
+    final sectionCount =
+        _allSectionsReady ? SettingsView._sections.length : 1;
+    final totalItems = sectionCount + (hasHeader ? 1 : 0);
+
+    final list = ListView.builder(
+      scrollCacheExtent:
+          ScrollCacheExtent.pixels(widget.isEmbeddedInDialog ? 0.0 : 250.0),
+      padding: EdgeInsets.symmetric(
+        horizontal: widget.isEmbeddedInDialog ? 24 : 32,
+        vertical: widget.isEmbeddedInDialog ? 20 : 28,
+      ),
+      itemCount: totalItems,
+      itemBuilder: (context, index) {
+        if (hasHeader && index == 0) {
+          return const _SettingsPageHeader();
+        }
+        final sectionIndex = hasHeader ? index - 1 : index;
+        final child = SettingsView._sections[sectionIndex];
+        if (sectionIndex == SettingsView._sections.length - 1) {
+          return child;
+        }
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 18),
+          child: child,
+        );
+      },
+    );
+
+    if (widget.isEmbeddedInDialog) {
+      return list;
+    }
+    return _ThemedSettingsPageSurface(child: list);
+  }
+}
+
+class _ThemedSettingsPageSurface extends StatelessWidget {
+  const _ThemedSettingsPageSurface({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: VexumiColors.of(context).background,
+      animationDuration: Duration.zero,
+      child: child,
+    );
+  }
+}
+
+class _SettingsPageHeader extends ConsumerWidget {
+  const _SettingsPageHeader();
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final settings = ref.watch(settingsProvider);
-    final notifier = ref.read(settingsProvider.notifier);
-    final s = AppStrings(settings.language);
+    final s = AppStrings(ref.watch(settingsProvider.select((v) => v.language)));
     final c = VexumiColors.of(context);
-
-    return Material(
-      color: isEmbeddedInDialog ? c.surface : c.background,
-      child: ListView(
-        padding: EdgeInsets.symmetric(
-          horizontal: isEmbeddedInDialog ? 24 : 32,
-          vertical: isEmbeddedInDialog ? 20 : 28,
-        ),
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: Row(
         children: [
-          if (!isEmbeddedInDialog) ...[
-            Row(
-              children: [
-                Icon(
-                  FluentIcons.settings_24_regular,
-                  size: 24,
-                  color: c.primary,
-                ),
-                const SizedBox(width: 12),
-                Text(
-                  s.appSettings,
-                  style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 24),
-          ],
-          _SettingsSectionCard(
-            icon: FluentIcons.color_20_regular,
-            title: s.appearanceTitle,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  s.themeTitle,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: c.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                LayoutBuilder(
-                  builder: (ctx, constraints) {
-                    final cols = constraints.maxWidth >= 680
-                        ? 4
-                        : (constraints.maxWidth >= 460 ? 2 : 1);
-                    const gap = 10.0;
-                    final cardWidth =
-                        (constraints.maxWidth - gap * (cols - 1)) / cols;
-                    final themeSpecs =
-                        <
-                          (
-                            AppThemeMode,
-                            String,
-                            String,
-                            IconData,
-                            VexumiPalette,
-                          )
-                        >[
-                          (
-                            AppThemeMode.dark,
-                            s.themeDarkName,
-                            s.themeDarkDesc,
-                            FluentIcons.weather_moon_20_regular,
-                            VexumiPalette.dark,
-                          ),
-                          (
-                            AppThemeMode.light,
-                            s.themeLightName,
-                            s.themeLightDesc,
-                            FluentIcons.weather_sunny_20_regular,
-                            VexumiPalette.light,
-                          ),
-                          (
-                            AppThemeMode.oled,
-                            s.themeOledName,
-                            s.themeOledDesc,
-                            FluentIcons.color_20_regular,
-                            VexumiPalette.oled,
-                          ),
-                          (
-                            AppThemeMode.midnightBlue,
-                            s.themeMidnightBlueName,
-                            s.themeMidnightBlueDesc,
-                            FluentIcons.weather_moon_20_filled,
-                            VexumiPalette.midnightBlue,
-                          ),
-                          (
-                            AppThemeMode.graphite,
-                            s.themeGraphiteName,
-                            s.themeGraphiteDesc,
-                            FluentIcons.dark_theme_20_regular,
-                            VexumiPalette.graphite,
-                          ),
-                          (
-                            AppThemeMode.nord,
-                            s.themeNordName,
-                            s.themeNordDesc,
-                            FluentIcons.weather_snowflake_20_regular,
-                            VexumiPalette.nord,
-                          ),
-                          (
-                            AppThemeMode.violet,
-                            s.themeVioletName,
-                            s.themeVioletDesc,
-                            FluentIcons.sparkle_20_regular,
-                            VexumiPalette.violet,
-                          ),
-                          (
-                            AppThemeMode.emerald,
-                            s.themeEmeraldName,
-                            s.themeEmeraldDesc,
-                            FluentIcons.leaf_two_20_regular,
-                            VexumiPalette.emerald,
-                          ),
-                        ];
-
-                    return Wrap(
-                      spacing: gap,
-                      runSpacing: gap,
-                      children: [
-                        for (final spec in themeSpecs)
-                          SizedBox(
-                            width: cardWidth,
-                            child: _ThemeOptionCard(
-                              mode: spec.$1,
-                              selected: settings.themeMode == spec.$1,
-                              title: spec.$2,
-                              subtitle: spec.$3,
-                              icon: spec.$4,
-                              previewBg: spec.$5.background,
-                              previewSurface: spec.$5.surfaceElevated,
-                              previewAccent: spec.$5.primary,
-                              previewText: spec.$5.textPrimary,
-                              onTap: () => notifier.setThemeMode(spec.$1),
-                            ),
-                          ),
-                      ],
-                    );
-                  },
-                ),
-              ],
-            ),
+          Icon(
+            FluentIcons.settings_24_regular,
+            size: 24,
+            color: c.primary,
           ),
-          const SizedBox(height: 18),
-          _SettingsSectionCard(
-            icon: FluentIcons.text_font_20_regular,
-            title: s.typographyTitle,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  s.fontFamilySetting,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: c.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                _FontOptionTile(
-                  font: AppFontFamily.system,
-                  selected: settings.fontFamily == AppFontFamily.system,
-                  title: s.fontSystemName,
-                  description: s.fontSystemDesc,
-                  sampleText: 'Аа Бб Вв — Быстрый видеомонтаж в Vexumi Studio • 00:01:24:15',
-                  onTap: () => notifier.setFontFamily(AppFontFamily.system),
-                ),
-                const SizedBox(height: 8),
-                _FontOptionTile(
-                  font: AppFontFamily.googleSans,
-                  selected: settings.fontFamily == AppFontFamily.googleSans,
-                  title: s.fontGoogleSansName,
-                  description: s.fontGoogleSansDesc,
-                  sampleText: 'Аа Бб Вв — Быстрый видеомонтаж в Vexumi Studio • 00:01:24:15',
-                  onTap: () => notifier.setFontFamily(AppFontFamily.googleSans),
-                ),
-                const SizedBox(height: 8),
-                _FontOptionTile(
-                  font: AppFontFamily.jetbrainsMono,
-                  selected: settings.fontFamily == AppFontFamily.jetbrainsMono,
-                  title: s.fontJetBrainsMonoName,
-                  description: s.fontJetBrainsMonoDesc,
-                  sampleText: 'Аа Бб Вв — Быстрый видеомонтаж в Vexumi Studio • 00:01:24:15',
-                  onTap: () =>
-                      notifier.setFontFamily(AppFontFamily.jetbrainsMono),
-                ),
-              ],
+          const SizedBox(width: 12),
+          Text(
+            s.appSettings,
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              color: c.textPrimary,
             ),
-          ),
-          const SizedBox(height: 18),
-          _SettingsSectionCard(
-            icon: FluentIcons.local_language_20_regular,
-            title: s.languageSetting,
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    s.languageSetting,
-                    style: TextStyle(fontSize: 13, color: c.textPrimary),
-                  ),
-                ),
-                SegmentedButton<AppLanguage>(
-                  segments: const [
-                    ButtonSegment(
-                      value: AppLanguage.en,
-                      label: Text('English'),
-                    ),
-                    ButtonSegment(
-                      value: AppLanguage.ru,
-                      label: Text('Русский'),
-                    ),
-                  ],
-                  selected: {settings.language},
-                  onSelectionChanged: (sel) => notifier.setLanguage(sel.first),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          _SettingsSectionCard(
-            icon: FluentIcons.save_20_regular,
-            title: s.autosave,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SwitchListTile(
-                  title: Text(s.autosave),
-                  value: settings.autosaveEnabled,
-                  onChanged: notifier.setAutosaveEnabled,
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<int>(
-                  initialValue: settings.autosaveSeconds,
-                  decoration: InputDecoration(labelText: s.autosaveInterval),
-                  items: SettingsState.autosaveIntervals.map((seconds) {
-                    final unit = seconds < 60
-                        ? (s.isRu ? 'с' : 's')
-                        : (s.isRu ? 'мин' : 'min');
-                    return DropdownMenuItem(
-                      value: seconds,
-                      child: Text(
-                        seconds == SettingsState.autosaveImmediately
-                            ? (s.isRu ? 'Сразу' : 'Immediately')
-                            : '${seconds < 60 ? seconds : seconds ~/ 60} $unit',
-                      ),
-                    );
-                  }).toList(),
-                  onChanged: settings.autosaveEnabled
-                      ? (value) => notifier.setAutosaveSeconds(value!)
-                      : null,
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<int>(
-                  initialValue: settings.autosaveBackups,
-                  decoration: InputDecoration(labelText: s.autosaveBackups),
-                  items: List.generate(
-                    11,
-                    (count) =>
-                        DropdownMenuItem(value: count, child: Text('$count')),
-                  ),
-                  onChanged: (value) => notifier.setAutosaveBackups(value!),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          _SettingsSectionCard(
-            icon: FluentIcons.options_20_regular,
-            title: s.workspaceLayoutTitle,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 8,
-                  children: [
-                    _DimensionChip(
-                      label: s.leftPanelLabel,
-                      value: '${settings.leftPanelWidth.round()} px',
-                    ),
-                    _DimensionChip(
-                      label: s.rightPanelLabel,
-                      value: '${settings.rightPanelWidth.round()} px',
-                    ),
-                    _DimensionChip(
-                      label: s.timelinePanelLabel,
-                      value: '${settings.timelineHeight.round()} px',
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        s.resetLayoutDesc,
-                        style: TextStyle(fontSize: 12, color: c.textSecondary),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    OutlinedButton.icon(
-                      onPressed: notifier.resetPanelSizes,
-                      icon: const Icon(
-                        FluentIcons.arrow_reset_20_regular,
-                        size: 17,
-                      ),
-                      label: Text(s.resetLayoutButton),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          _SettingsSectionCard(
-            icon: FluentIcons.sparkle_20_regular,
-            title: settings.aiDisabled
-                ? (s.isRu ? 'Искусственный интеллект' : 'Artificial Intelligence')
-                : (s.isRu
-                      ? 'Искусственный интеллект (Vexumi AI)'
-                      : 'Artificial Intelligence (Vexumi AI)'),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                CompactSwitchTile(
-                  key: const ValueKey('settings-disable-ai'),
-                  title: s.isRu ? 'Отключить ИИ' : 'Disable AI',
-                  value: settings.aiDisabled,
-                  onChanged: notifier.setAiDisabled,
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  s.isRu
-                      ? 'Убирает все функции ИИ из интерфейса и не даёт им работать. Проекты, субтитры и результаты анализа сохраняются.'
-                      : 'Removes every AI feature from the interface and stops it from running. Projects, subtitles and analysis results are kept.',
-                  style: TextStyle(fontSize: 12, color: c.textSecondary),
-                ),
-                if (!settings.aiDisabled) ...[
-                  const SizedBox(height: 16),
-                  const _AiSettingsSection(),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          _SettingsSectionCard(
-            icon: FluentIcons.plug_connected_20_regular,
-            title: s.isRu
-                ? 'Интеграции с платформами'
-                : 'Platform Integrations',
-            child: const _PlatformIntegrationsSection(),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _AppearanceSettingsSection extends ConsumerWidget {
+  const _AppearanceSettingsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final appearance = ref.watch(settingsProvider.select(
+      (v) => (language: v.language, themeMode: v.themeMode),
+    ));
+    final notifier = ref.read(settingsProvider.notifier);
+    final s = AppStrings(appearance.language);
+
+    final themeSpecs =
+        <(AppThemeMode, String, String, IconData, VexumiPalette)>[
+      (
+        AppThemeMode.dark,
+        s.themeDarkName,
+        s.themeDarkDesc,
+        FluentIcons.weather_moon_20_regular,
+        VexumiPalette.dark,
+      ),
+      (
+        AppThemeMode.light,
+        s.themeLightName,
+        s.themeLightDesc,
+        FluentIcons.weather_sunny_20_regular,
+        VexumiPalette.light,
+      ),
+      (
+        AppThemeMode.oled,
+        s.themeOledName,
+        s.themeOledDesc,
+        FluentIcons.color_20_regular,
+        VexumiPalette.oled,
+      ),
+      (
+        AppThemeMode.midnightBlue,
+        s.themeMidnightBlueName,
+        s.themeMidnightBlueDesc,
+        FluentIcons.weather_moon_20_filled,
+        VexumiPalette.midnightBlue,
+      ),
+      (
+        AppThemeMode.graphite,
+        s.themeGraphiteName,
+        s.themeGraphiteDesc,
+        FluentIcons.dark_theme_20_regular,
+        VexumiPalette.graphite,
+      ),
+      (
+        AppThemeMode.nord,
+        s.themeNordName,
+        s.themeNordDesc,
+        FluentIcons.weather_snowflake_20_regular,
+        VexumiPalette.nord,
+      ),
+      (
+        AppThemeMode.violet,
+        s.themeVioletName,
+        s.themeVioletDesc,
+        FluentIcons.sparkle_20_regular,
+        VexumiPalette.violet,
+      ),
+      (
+        AppThemeMode.emerald,
+        s.themeEmeraldName,
+        s.themeEmeraldDesc,
+        FluentIcons.leaf_two_20_regular,
+        VexumiPalette.emerald,
+      ),
+    ];
+
+    return _SettingsSectionCard(
+      icon: FluentIcons.color_20_regular,
+      title: s.appearanceTitle,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Builder(
+            builder: (ctx) => Text(
+              s.themeTitle,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: VexumiColors.of(ctx).textSecondary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final cols = constraints.maxWidth >= 680
+                  ? 4
+                  : (constraints.maxWidth >= 460 ? 2 : 1);
+              const gap = 10.0;
+              final cardWidth =
+                  (constraints.maxWidth - gap * (cols - 1)) / cols;
+              return Wrap(
+                spacing: gap,
+                runSpacing: gap,
+                children: [
+                  for (final spec in themeSpecs)
+                    SizedBox(
+                      width: cardWidth,
+                      child: _ThemeOptionCard(
+                        mode: spec.$1,
+                        selected: appearance.themeMode == spec.$1,
+                        title: spec.$2,
+                        subtitle: spec.$3,
+                        icon: spec.$4,
+                        previewBg: spec.$5.background,
+                        previewSurface: spec.$5.surfaceElevated,
+                        previewAccent: spec.$5.primary,
+                        previewText: spec.$5.textPrimary,
+                        onTap: () => notifier.setThemeMode(spec.$1),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TypographySettingsSection extends ConsumerWidget {
+  const _TypographySettingsSection();
+
+  static const _sample =
+      'Аа Бб Вв — Быстрый видеомонтаж в Vexumi Studio • 00:01:24:15';
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final typo = ref.watch(settingsProvider.select(
+      (v) => (language: v.language, fontFamily: v.fontFamily),
+    ));
+    final notifier = ref.read(settingsProvider.notifier);
+    final s = AppStrings(typo.language);
+
+    return _SettingsSectionCard(
+      icon: FluentIcons.text_font_20_regular,
+      title: s.typographyTitle,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Builder(
+            builder: (ctx) => Text(
+              s.fontFamilySetting,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: VexumiColors.of(ctx).textSecondary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          _FontOptionTile(
+            font: AppFontFamily.system,
+            selected: typo.fontFamily == AppFontFamily.system,
+            title: s.fontSystemName,
+            description: s.fontSystemDesc,
+            sampleText: _sample,
+            onTap: () => notifier.setFontFamily(AppFontFamily.system),
+          ),
+          const SizedBox(height: 8),
+          _FontOptionTile(
+            font: AppFontFamily.googleSans,
+            selected: typo.fontFamily == AppFontFamily.googleSans,
+            title: s.fontGoogleSansName,
+            description: s.fontGoogleSansDesc,
+            sampleText: _sample,
+            onTap: () => notifier.setFontFamily(AppFontFamily.googleSans),
+          ),
+          const SizedBox(height: 8),
+          _FontOptionTile(
+            font: AppFontFamily.jetbrainsMono,
+            selected: typo.fontFamily == AppFontFamily.jetbrainsMono,
+            title: s.fontJetBrainsMonoName,
+            description: s.fontJetBrainsMonoDesc,
+            sampleText: _sample,
+            onTap: () => notifier.setFontFamily(AppFontFamily.jetbrainsMono),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LanguageSettingsSection extends ConsumerWidget {
+  const _LanguageSettingsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final language = ref.watch(settingsProvider.select((v) => v.language));
+    final notifier = ref.read(settingsProvider.notifier);
+    final s = AppStrings(language);
+    final c = VexumiColors.of(context);
+
+    return _SettingsSectionCard(
+      icon: FluentIcons.local_language_20_regular,
+      title: s.languageSetting,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              s.languageSetting,
+              style: TextStyle(fontSize: 13, color: c.textPrimary),
+            ),
+          ),
+          SegmentedButton<AppLanguage>(
+            segments: const [
+              ButtonSegment(
+                value: AppLanguage.en,
+                label: Text('English'),
+              ),
+              ButtonSegment(
+                value: AppLanguage.ru,
+                label: Text('Русский'),
+              ),
+            ],
+            selected: {language},
+            onSelectionChanged: (sel) => notifier.setLanguage(sel.first),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AutosaveSettingsSection extends ConsumerWidget {
+  const _AutosaveSettingsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final auto = ref.watch(settingsProvider.select(
+      (v) => (
+        language: v.language,
+        autosaveEnabled: v.autosaveEnabled,
+        autosaveSeconds: v.autosaveSeconds,
+        autosaveBackups: v.autosaveBackups,
+      ),
+    ));
+    final notifier = ref.read(settingsProvider.notifier);
+    final s = AppStrings(auto.language);
+
+    return _SettingsSectionCard(
+      icon: FluentIcons.save_20_regular,
+      title: s.autosave,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SwitchListTile(
+            title: Text(s.autosave),
+            value: auto.autosaveEnabled,
+            onChanged: notifier.setAutosaveEnabled,
+          ),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<int>(
+            initialValue: auto.autosaveSeconds,
+            decoration: InputDecoration(labelText: s.autosaveInterval),
+            items: SettingsState.autosaveIntervals.map((seconds) {
+              final unit = seconds < 60
+                  ? (s.isRu ? 'с' : 's')
+                  : (s.isRu ? 'мин' : 'min');
+              return DropdownMenuItem(
+                value: seconds,
+                child: Text(
+                  seconds == SettingsState.autosaveImmediately
+                      ? (s.isRu ? 'Сразу' : 'Immediately')
+                      : '${seconds < 60 ? seconds : seconds ~/ 60} $unit',
+                ),
+              );
+            }).toList(),
+            onChanged: auto.autosaveEnabled
+                ? (value) => notifier.setAutosaveSeconds(value!)
+                : null,
+          ),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<int>(
+            initialValue: auto.autosaveBackups,
+            decoration: InputDecoration(labelText: s.autosaveBackups),
+            items: List.generate(
+              11,
+              (count) => DropdownMenuItem(value: count, child: Text('$count')),
+            ),
+            onChanged: (value) => notifier.setAutosaveBackups(value!),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WorkspaceLayoutSettingsSection extends ConsumerWidget {
+  const _WorkspaceLayoutSettingsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final layout = ref.watch(settingsProvider.select(
+      (v) => (
+        language: v.language,
+        leftPanelWidth: v.leftPanelWidth,
+        rightPanelWidth: v.rightPanelWidth,
+        timelineHeight: v.timelineHeight,
+      ),
+    ));
+    final notifier = ref.read(settingsProvider.notifier);
+    final s = AppStrings(layout.language);
+    final c = VexumiColors.of(context);
+
+    return _SettingsSectionCard(
+      icon: FluentIcons.options_20_regular,
+      title: s.workspaceLayoutTitle,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              _DimensionChip(
+                label: s.leftPanelLabel,
+                value: '${layout.leftPanelWidth.round()} px',
+              ),
+              _DimensionChip(
+                label: s.rightPanelLabel,
+                value: '${layout.rightPanelWidth.round()} px',
+              ),
+              _DimensionChip(
+                label: s.timelinePanelLabel,
+                value: '${layout.timelineHeight.round()} px',
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.resetLayoutDesc,
+                  style: TextStyle(fontSize: 12, color: c.textSecondary),
+                ),
+              ),
+              const SizedBox(width: 12),
+              OutlinedButton.icon(
+                onPressed: notifier.resetPanelSizes,
+                icon: const Icon(
+                  FluentIcons.arrow_reset_20_regular,
+                  size: 17,
+                ),
+                label: Text(s.resetLayoutButton),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AiToggleSettingsSection extends ConsumerWidget {
+  const _AiToggleSettingsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ai = ref.watch(settingsProvider.select(
+      (v) => (language: v.language, aiDisabled: v.aiDisabled),
+    ));
+    final notifier = ref.read(settingsProvider.notifier);
+    final s = AppStrings(ai.language);
+    final c = VexumiColors.of(context);
+
+    return _SettingsSectionCard(
+      icon: FluentIcons.sparkle_20_regular,
+      title: ai.aiDisabled
+          ? (s.isRu ? 'Искусственный интеллект' : 'Artificial Intelligence')
+          : (s.isRu
+              ? 'Искусственный интеллект (Vexumi AI)'
+              : 'Artificial Intelligence (Vexumi AI)'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          CompactSwitchTile(
+            key: const ValueKey('settings-disable-ai'),
+            title: s.isRu ? 'Отключить ИИ' : 'Disable AI',
+            value: ai.aiDisabled,
+            onChanged: notifier.setAiDisabled,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            s.isRu
+                ? 'Убирает все функции ИИ из интерфейса и не даёт им работать. Проекты, субтитры и результаты анализа сохраняются.'
+                : 'Removes every AI feature from the interface and stops it from running. Projects, subtitles and analysis results are kept.',
+            style: TextStyle(fontSize: 12, color: c.textSecondary),
+          ),
+          if (!ai.aiDisabled) ...[
+            const SizedBox(height: 16),
+            const _AiSettingsSection(),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _PlatformIntegrationsSettingsSection extends ConsumerWidget {
+  const _PlatformIntegrationsSettingsSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = AppStrings(ref.watch(settingsProvider.select((v) => v.language)));
+    return _SettingsSectionCard(
+      icon: FluentIcons.plug_connected_20_regular,
+      title: s.isRu ? 'Интеграции с платформами' : 'Platform Integrations',
+      child: const _PlatformIntegrationsSection(),
     );
   }
 }
@@ -459,6 +663,7 @@ class _SettingsSectionCard extends StatelessWidget {
     final c = VexumiColors.of(context);
     return Material(
       color: c.surface,
+      animationDuration: Duration.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusMd),
         side: BorderSide(color: c.border),
@@ -522,6 +727,7 @@ class _ThemeOptionCard extends StatelessWidget {
     final c = VexumiColors.of(context);
     return Material(
       color: selected ? c.primaryMuted : c.surfaceElevated,
+      animationDuration: Duration.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusMd),
         side: BorderSide(
@@ -543,55 +749,11 @@ class _ThemeOptionCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Theme miniature preview
-              Container(
-                height: 46,
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: previewBg,
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: previewText.withValues(alpha: 0.16),
-                    width: 1,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 24,
-                      decoration: BoxDecoration(
-                        color: previewSurface,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Container(
-                            height: 6,
-                            width: 48,
-                            decoration: BoxDecoration(
-                              color: previewAccent,
-                              borderRadius: BorderRadius.circular(3),
-                            ),
-                          ),
-                          const SizedBox(height: 5),
-                          Container(
-                            height: 5,
-                            width: 68,
-                            decoration: BoxDecoration(
-                              color: previewText.withValues(alpha: 0.5),
-                              borderRadius: BorderRadius.circular(3),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+              _ThemePreviewSwatch(
+                previewBg: previewBg,
+                previewSurface: previewSurface,
+                previewAccent: previewAccent,
+                previewText: previewText,
               ),
               const SizedBox(height: 10),
               Row(
@@ -633,6 +795,75 @@ class _ThemeOptionCard extends StatelessWidget {
   }
 }
 
+class _ThemePreviewSwatch extends StatelessWidget {
+  const _ThemePreviewSwatch({
+    required this.previewBg,
+    required this.previewSurface,
+    required this.previewAccent,
+    required this.previewText,
+  });
+
+  final Color previewBg;
+  final Color previewSurface;
+  final Color previewAccent;
+  final Color previewText;
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: Container(
+        height: 46,
+        padding: const EdgeInsets.all(6),
+        decoration: BoxDecoration(
+          color: previewBg,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: previewText.withValues(alpha: 0.16),
+            width: 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 24,
+              decoration: BoxDecoration(
+                color: previewSurface,
+                borderRadius: BorderRadius.circular(4),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Container(
+                    height: 6,
+                    width: 48,
+                    decoration: BoxDecoration(
+                      color: previewAccent,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Container(
+                    height: 5,
+                    width: 68,
+                    decoration: BoxDecoration(
+                      color: previewText.withValues(alpha: 0.5),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _FontOptionTile extends StatelessWidget {
   const _FontOptionTile({
     required this.font,
@@ -655,6 +886,7 @@ class _FontOptionTile extends StatelessWidget {
     final c = VexumiColors.of(context);
     return Material(
       color: selected ? c.primaryMuted : c.surfaceElevated,
+      animationDuration: Duration.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
         side: BorderSide(
@@ -826,7 +1058,8 @@ class _AiSettingsSectionState extends ConsumerState<_AiSettingsSection> {
   @override
   Widget build(BuildContext context) {
     final aiState = ref.watch(vexumiAiProvider);
-    final isRu = ref.watch(settingsProvider).language == AppLanguage.ru;
+    final isRu =
+        ref.watch(settingsProvider.select((v) => v.language)) == AppLanguage.ru;
     final c = VexumiColors.of(context);
     final notifier = ref.read(vexumiAiProvider.notifier);
     final health = aiState.providerHealth;
@@ -1177,7 +1410,8 @@ class _PlatformIntegrationsSectionState
   Widget build(BuildContext context) {
     final integrations = ref.watch(platformIntegrationsProvider);
     final notifier = ref.read(platformIntegrationsProvider.notifier);
-    final isRu = ref.watch(settingsProvider).language == AppLanguage.ru;
+    final isRu =
+        ref.watch(settingsProvider.select((v) => v.language)) == AppLanguage.ru;
     final c = VexumiColors.of(context);
 
     return Column(

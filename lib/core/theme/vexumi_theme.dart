@@ -496,11 +496,29 @@ class VexumiSpacing {
   static const double radiusLg = 14;
 }
 
+final Map<(AppThemeMode, AppFontFamily), ThemeData> _vexumiThemeCache =
+    <(AppThemeMode, AppFontFamily), ThemeData>{};
+
 ThemeData buildVexumiTheme({
   AppThemeMode themeMode = AppThemeMode.dark,
   AppFontFamily fontFamily = AppFontFamily.system,
 }) {
   VexumiColors.setActiveMode(themeMode);
+  final key = (themeMode, fontFamily);
+  final cached = _vexumiThemeCache[key];
+  if (cached != null) return cached;
+  final theme = _createVexumiTheme(
+    themeMode: themeMode,
+    fontFamily: fontFamily,
+  );
+  _vexumiThemeCache[key] = theme;
+  return theme;
+}
+
+ThemeData _createVexumiTheme({
+  required AppThemeMode themeMode,
+  required AppFontFamily fontFamily,
+}) {
   final p = VexumiPalette.forMode(themeMode);
   final isLight = themeMode == AppThemeMode.light;
   final brightness = isLight ? Brightness.light : Brightness.dark;
@@ -586,7 +604,6 @@ ThemeData buildVexumiTheme({
     hoverColor: p.hoverOverlay,
     focusColor: p.focusOverlay,
     textTheme: fullTextTheme,
-    primaryTextTheme: fullTextTheme,
     iconTheme: IconThemeData(
       color: p.textSecondary,
       size: 18,
@@ -599,6 +616,7 @@ ThemeData buildVexumiTheme({
         focusColor: p.focusOverlay,
         highlightColor: p.pressedOverlay,
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.selected)) {
@@ -627,6 +645,7 @@ ThemeData buildVexumiTheme({
           borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
         ),
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.pressed)) {
@@ -650,6 +669,7 @@ ThemeData buildVexumiTheme({
           borderRadius: BorderRadius.circular(VexumiSpacing.radiusSm + 2),
         ),
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.pressed)) return p.pressedOverlay;
@@ -665,6 +685,7 @@ ThemeData buildVexumiTheme({
         disabledForegroundColor: p.disabledForeground,
         textStyle: ts(size: 13, weight: FontWeight.w500),
       ).copyWith(
+        animationDuration: Duration.zero,
         overlayColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) return Colors.transparent;
           if (states.contains(WidgetState.pressed)) return p.pressedOverlay;
@@ -676,6 +697,7 @@ ThemeData buildVexumiTheme({
     ),
     segmentedButtonTheme: SegmentedButtonThemeData(
       style: ButtonStyle(
+        animationDuration: Duration.zero,
         textStyle: WidgetStatePropertyAll(
           ts(size: 12.5, weight: FontWeight.w600),
         ),
@@ -796,6 +818,7 @@ ThemeData buildVexumiTheme({
     ),
     menuButtonTheme: MenuButtonThemeData(
       style: ButtonStyle(
+        animationDuration: Duration.zero,
         textStyle: WidgetStatePropertyAll(ts(size: 13)),
         foregroundColor: WidgetStatePropertyAll(p.textPrimary),
         overlayColor: WidgetStateProperty.resolveWith((states) {

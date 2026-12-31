@@ -1,6 +1,7 @@
 #include "media_decoder.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -22,6 +23,25 @@ extern "C" {
 
 namespace vexumi {
 namespace {
+
+void compute_scaled_size(int32_t src_w,
+                         int32_t src_h,
+                         int32_t max_w,
+                         int32_t max_h,
+                         int32_t* out_w,
+                         int32_t* out_h) {
+  if (src_w <= 0 || src_h <= 0 || max_w <= 0 || max_h <= 0 ||
+      (src_w <= max_w && src_h <= max_h)) {
+    *out_w = src_w;
+    *out_h = src_h;
+    return;
+  }
+  const double scale =
+      std::min(static_cast<double>(max_w) / static_cast<double>(src_w),
+               static_cast<double>(max_h) / static_cast<double>(src_h));
+  *out_w = std::max<int32_t>(1, static_cast<int32_t>(std::lround(src_w * scale)));
+  *out_h = std::max<int32_t>(1, static_cast<int32_t>(std::lround(src_h * scale)));
+}
 
 int32_t get_stream_rotation_deg(const AVStream* stream) {
   if (!stream || !stream->codecpar) return 0;
@@ -134,6 +154,12 @@ void VideoSourceDecoder::close_internal() {
     sws_freeContext(sws_ctx_);
     sws_ctx_ = nullptr;
   }
+  sws_src_w_ = 0;
+  sws_src_h_ = 0;
+  sws_dst_w_ = 0;
+  sws_dst_h_ = 0;
+  sws_src_fmt_ = -1;
+  sws_temp_.clear();
   if (pkt_) av_packet_free(&pkt_);
   if (best_raw_frame_) av_frame_free(&best_raw_frame_);
   if (dec_frame_) av_frame_free(&dec_frame_);
@@ -218,7 +244,9 @@ bool VideoSourceDecoder::open_internal(bool try_hw) {
 
 std::shared_ptr<BgraFrame> VideoSourceDecoder::convert_avframe_to_bgra(
     AVFrame* src_frame,
-    int64_t pts_us) {
+    int64_t pts_us,
+    int32_t max_width,
+    int32_t max_height) {
   AVFrame* sw_src = src_frame;
   if (src_frame->format == AV_PIX_FMT_D3D11 ||
       src_frame->hw_frames_ctx != nullptr) {
@@ -234,31 +262,82 @@ std::shared_ptr<BgraFrame> VideoSourceDecoder::convert_avframe_to_bgra(
   const auto pix_fmt = static_cast<AVPixelFormat>(sw_src->format);
   if (w <= 0 || h <= 0 || pix_fmt == AV_PIX_FMT_NONE) return nullptr;
 
+  const bool swapped = (rotation_deg_ == 90 || rotation_deg_ == 270);
+  const int32_t orient_w = swapped ? h : w;
+  const int32_t orient_h = swapped ? w : h;
+  int32_t target_orient_w = orient_w;
+  int32_t target_orient_h = orient_h;
+  compute_scaled_size(orient_w, orient_h, max_width, max_height,
+                      &target_orient_w, &target_orient_h);
+  const int dst_w = swapped ? target_orient_h : target_orient_w;
+  const int dst_h = swapped ? target_orient_w : target_orient_h;
+
   if (!sws_ctx_ || sws_src_w_ != w || sws_src_h_ != h ||
+      sws_dst_w_ != dst_w || sws_dst_h_ != dst_h ||
       sws_src_fmt_ != sw_src->format) {
-    sws_ctx_ = sws_getCachedContext(sws_ctx_, w, h, pix_fmt, w, h,
+    sws_ctx_ = sws_getCachedContext(sws_ctx_, w, h, pix_fmt, dst_w, dst_h,
                                     AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr,
                                     nullptr, nullptr);
     sws_src_w_ = w;
     sws_src_h_ = h;
+    sws_dst_w_ = dst_w;
+    sws_dst_h_ = dst_h;
     sws_src_fmt_ = sw_src->format;
   }
   if (!sws_ctx_) return nullptr;
 
-  std::vector<uint8_t> temp(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-  uint8_t* dst_data[4] = {temp.data(), nullptr, nullptr, nullptr};
-  int dst_linesize[4] = {w * 4, 0, 0, 0};
+  if (rotation_deg_ == 0) {
+    auto out = std::make_shared<BgraFrame>();
+    out->pts_us = pts_us;
+    out->width = dst_w;
+    out->height = dst_h;
+    out->pixels.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) *
+                       4);
+    uint8_t* dst_data[4] = {out->pixels.data(), nullptr, nullptr, nullptr};
+    int dst_linesize[4] = {dst_w * 4, 0, 0, 0};
+    sws_scale(sws_ctx_, sw_src->data, sw_src->linesize, 0, h, dst_data,
+              dst_linesize);
+    return out;
+  }
+
+  const size_t temp_bytes =
+      static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4;
+  if (sws_temp_.size() != temp_bytes) {
+    sws_temp_.resize(temp_bytes);
+  }
+  uint8_t* dst_data[4] = {sws_temp_.data(), nullptr, nullptr, nullptr};
+  int dst_linesize[4] = {dst_w * 4, 0, 0, 0};
   sws_scale(sws_ctx_, sw_src->data, sw_src->linesize, 0, h, dst_data,
             dst_linesize);
 
-  return rotate_bgra_frame(temp.data(), w, h, w * 4, rotation_deg_, pts_us);
+  return rotate_bgra_frame(sws_temp_.data(), dst_w, dst_h, dst_w * 4,
+                           rotation_deg_, pts_us);
 }
 
 std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     int64_t target_us,
-    FrameCache* cache) {
+    FrameCache* cache,
+    int32_t max_width,
+    int32_t max_height) {
+  VideoDecodeOptions opts{};
+  opts.max_width = max_width;
+  opts.max_height = max_height;
+  return decode_frame_with_options(target_us, cache, opts);
+}
+
+std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
+    int64_t target_us,
+    FrameCache* cache,
+    const VideoDecodeOptions& options) {
+  if (options.out_aborted) *options.out_aborted = false;
+  if (options.out_is_exact) *options.out_is_exact = true;
+
   std::lock_guard<std::mutex> lock(mu_);
   if (!opened_) return nullptr;
+
+  const int32_t max_width = options.max_width;
+  const int32_t max_height = options.max_height;
+  const bool fast_scrub = options.fast_scrub;
 
   if (is_image_) {
     if (static_image_frame_) return static_image_frame_;
@@ -267,7 +346,7 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
       if (pkt_->stream_index == video_stream_idx_) {
         if (avcodec_send_packet(codec_ctx_, pkt_) >= 0) {
           if (avcodec_receive_frame(codec_ctx_, dec_frame_) >= 0) {
-            static_image_frame_ = convert_avframe_to_bgra(dec_frame_, 0);
+            static_image_frame_ = convert_avframe_to_bgra(dec_frame_, 0, 0, 0);
             av_frame_unref(dec_frame_);
             av_packet_unref(pkt_);
             break;
@@ -279,7 +358,7 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     if (!static_image_frame_) {
       avcodec_send_packet(codec_ctx_, nullptr);
       if (avcodec_receive_frame(codec_ctx_, dec_frame_) >= 0) {
-        static_image_frame_ = convert_avframe_to_bgra(dec_frame_, 0);
+        static_image_frame_ = convert_avframe_to_bgra(dec_frame_, 0, 0, 0);
         av_frame_unref(dec_frame_);
       }
     }
@@ -291,14 +370,28 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     target_us = std::max<int64_t>(0, duration_us_ - 1000);
   }
 
-  const int64_t half_frame_us =
-      std::max<int64_t>(18000, (frame_duration_us_ / 2) + 2500);
+  int32_t expected_w = out_width_;
+  int32_t expected_h = out_height_;
+  compute_scaled_size(out_width_, out_height_, max_width, max_height,
+                      &expected_w, &expected_h);
+  auto matches_size = [expected_w, expected_h](
+                          const std::shared_ptr<const BgraFrame>& f) -> bool {
+    if (!f) return false;
+    if (expected_w <= 0 || expected_h <= 0) return true;
+    return f->width == expected_w && f->height == expected_h;
+  };
+
+  // Scale tolerance to actual frame duration so 60fps (16.67ms) never
+  // aliases adjacent frames.
+  const int64_t half_frame_us = std::min<int64_t>(
+      (frame_duration_us_ * 3) / 5,
+      std::max<int64_t>(2000, (frame_duration_us_ / 2) + 500));
   const bool is_forward_step =
       (last_req_target_us_ >= 0 && target_us >= last_req_target_us_ &&
        (target_us - last_req_target_us_) <=
            std::max<int64_t>(250000, frame_duration_us_ * 4));
 
-  if (last_returned_frame_ &&
+  if (matches_size(last_returned_frame_) &&
       std::abs(last_returned_frame_->pts_us - target_us) <= half_frame_us) {
     if (!is_forward_step ||
         target_us <= last_returned_frame_->pts_us + half_frame_us) {
@@ -308,8 +401,9 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
   }
 
   if (cache) {
-    if (auto cached = cache->find_nearest(path_, target_us, half_frame_us)) {
-      if (is_forward_step && last_returned_frame_ &&
+    if (auto cached = cache->find_nearest(path_, target_us, half_frame_us,
+                                          expected_w, expected_h)) {
+      if (is_forward_step && matches_size(last_returned_frame_) &&
           cached->pts_us < last_returned_frame_->pts_us &&
           std::abs(last_returned_frame_->pts_us - target_us) <=
               frame_duration_us_ + 4000) {
@@ -321,10 +415,31 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
       fallback_frame_ = cached;
       return cached;
     }
+    if (fast_scrub) {
+      const int64_t fast_cache_tol_us =
+          std::max<int64_t>(80000, frame_duration_us_ * 4);
+      if (auto near_cached = cache->find_nearest(
+              path_, target_us, fast_cache_tol_us, expected_w, expected_h)) {
+        const bool is_same_as_shown =
+            matches_size(last_returned_frame_) &&
+            std::abs(near_cached->pts_us - last_returned_frame_->pts_us) <=
+                half_frame_us;
+        if (!is_same_as_shown) {
+          if (options.out_is_exact) {
+            *options.out_is_exact =
+                std::abs(near_cached->pts_us - target_us) <= half_frame_us;
+          }
+          last_req_target_us_ = target_us;
+          last_returned_frame_ = near_cached;
+          fallback_frame_ = near_cached;
+          return near_cached;
+        }
+      }
+    }
   }
 
-  if (decoder_draining_ && last_frame_ && last_decoded_pts_us_ >= 0 &&
-      target_us >= last_decoded_pts_us_) {
+  if (decoder_draining_ && matches_size(last_frame_) &&
+      last_decoded_pts_us_ >= 0 && target_us >= last_decoded_pts_us_) {
     last_req_target_us_ = target_us;
     last_returned_frame_ = last_frame_;
     return last_frame_;
@@ -332,17 +447,25 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
 
   AVStream* vs = fmt_ctx_->streams[video_stream_idx_];
   const int64_t forward_window_us = 1500000;  // 1.5s sequential decode window
+  const bool size_mismatch_at_current =
+      last_decoded_pts_us_ >= 0 &&
+      last_decoded_pts_us_ >= target_us - half_frame_us &&
+      !matches_size(last_frame_);
   const bool need_seek =
       last_decoded_pts_us_ < 0 || decoder_draining_ ||
+      size_mismatch_at_current ||
       target_us < last_decoded_pts_us_ - half_frame_us ||
       (target_us - last_decoded_pts_us_) > forward_window_us;
 
-  if (!need_seek && last_frame_ && last_decoded_pts_us_ >= 0 &&
+  if (!need_seek && matches_size(last_frame_) && last_decoded_pts_us_ >= 0 &&
       last_decoded_pts_us_ >= target_us - half_frame_us) {
     last_req_target_us_ = target_us;
     last_returned_frame_ = last_frame_;
     return last_frame_;
   }
+
+  bool aborted = false;
+  bool pass_is_exact = true;
 
   auto run_decode_pass = [&](int64_t seek_target_us,
                              bool do_seek) -> std::shared_ptr<const BgraFrame> {
@@ -361,10 +484,19 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
     int64_t best_raw_pts_us = -1;
     std::shared_ptr<const BgraFrame> converted_frame;
     bool reached_eof = false;
+    int decoded_in_pass = 0;
+    const auto pass_t0 = std::chrono::steady_clock::now();
 
     while (true) {
+      if (options.should_abort && options.should_abort()) {
+        aborted = true;
+        av_frame_unref(best_raw_frame_);
+        return nullptr;
+      }
+
       int recv = avcodec_receive_frame(codec_ctx_, dec_frame_);
       if (recv == 0) {
+        ++decoded_in_pass;
         int64_t raw_pts = dec_frame_->best_effort_timestamp;
         if (raw_pts == AV_NOPTS_VALUE) raw_pts = dec_frame_->pts;
         int64_t frame_us = (raw_pts != AV_NOPTS_VALUE)
@@ -374,7 +506,8 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
 
         if (frame_us >= target_us - half_frame_us) {
           av_frame_unref(best_raw_frame_);
-          auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us);
+          auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us, max_width,
+                                              max_height);
           av_frame_unref(dec_frame_);
           if (bgra) {
             converted_frame = bgra;
@@ -384,22 +517,53 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
               cache->put(path_, frame_us / 1000, bgra);
             }
           }
+          pass_is_exact = true;
           break;
-        } else {
-          if (!do_seek && frame_us >= target_us - frame_duration_us_ * 2) {
-            auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us);
+        }
+
+        // Fast-scrub progressive return: during rapid dragging across a long
+        // GOP, surface either a fresh keyframe or the furthest decoded frame
+        // after a 25ms decode slice so preview updates smoothly instead of
+        // freezing, while keeping decoder state warm for the next pass.
+        if (fast_scrub) {
+          const int64_t elapsed_us =
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - pass_t0)
+                  .count();
+          const bool far_after_keyframe =
+              do_seek && decoded_in_pass == 1 &&
+              (target_us - frame_us) > 250000 &&
+              (!matches_size(last_returned_frame_) ||
+               std::abs(last_returned_frame_->pts_us - frame_us) >
+                   half_frame_us);
+          const bool time_slice_done =
+              elapsed_us >= 25000 &&
+              (!matches_size(last_returned_frame_) ||
+               std::abs(last_returned_frame_->pts_us - frame_us) >
+                   half_frame_us);
+          if (far_after_keyframe || time_slice_done) {
+            av_frame_unref(best_raw_frame_);
+            auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us, max_width,
+                                                max_height);
+            av_frame_unref(dec_frame_);
             if (bgra) {
+              converted_frame = bgra;
               last_frame_ = bgra;
               fallback_frame_ = bgra;
               if (cache) {
                 cache->put(path_, frame_us / 1000, bgra);
               }
             }
+            pass_is_exact = false;
+            break;
           }
-          av_frame_unref(best_raw_frame_);
-          av_frame_move_ref(best_raw_frame_, dec_frame_);
-          best_raw_pts_us = frame_us;
         }
+
+        // Do not transfer/sws_scale intermediate skipped frames; retain the
+        // latest raw frame only in case EOF arrives before target_us.
+        av_frame_unref(best_raw_frame_);
+        av_frame_move_ref(best_raw_frame_, dec_frame_);
+        best_raw_pts_us = frame_us;
         continue;
       }
       if (recv == AVERROR_EOF) {
@@ -441,9 +605,10 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
       av_packet_unref(pkt_);
     }
 
-    if (!converted_frame && best_raw_frame_->width > 0 &&
+    if (!converted_frame && !aborted && best_raw_frame_->width > 0 &&
         best_raw_frame_->height > 0) {
-      auto bgra = convert_avframe_to_bgra(best_raw_frame_, best_raw_pts_us);
+      auto bgra = convert_avframe_to_bgra(best_raw_frame_, best_raw_pts_us,
+                                          max_width, max_height);
       if (bgra) {
         converted_frame = bgra;
         last_frame_ = bgra;
@@ -458,15 +623,32 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_at(
   };
 
   auto decoded = run_decode_pass(target_us, need_seek);
+  if (aborted) {
+    if (options.out_aborted) *options.out_aborted = true;
+    return nullptr;
+  }
   if (!decoded && target_us > 0) {
     decoded = run_decode_pass(std::max<int64_t>(0, target_us - 1000000), true);
+    if (aborted) {
+      if (options.out_aborted) *options.out_aborted = true;
+      return nullptr;
+    }
     if (!decoded && target_us > 1000000) {
       decoded = run_decode_pass(0, true);
+      if (aborted) {
+        if (options.out_aborted) *options.out_aborted = true;
+        return nullptr;
+      }
     }
   }
 
+  if (options.out_is_exact) {
+    *options.out_is_exact = pass_is_exact;
+  }
+
   if (decoded) {
-    if (is_forward_step && last_returned_frame_ &&
+    if (is_forward_step && pass_is_exact &&
+        matches_size(last_returned_frame_) &&
         decoded->pts_us < last_returned_frame_->pts_us &&
         std::abs(last_returned_frame_->pts_us - target_us) <=
             frame_duration_us_ + 4000) {

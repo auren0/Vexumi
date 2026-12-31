@@ -1,6 +1,11 @@
 #include "vexumi_engine.h"
 
 #include "core/audio_mixer.hpp"
+#include "core/media_decoder.hpp"
+#include "core/playback_grid.hpp"
+#include "core/prefetch_queue.hpp"
+#include "core/seek_coalescer.hpp"
+#include "core/surface_ring_policy.hpp"
 #include "core/timeline_model.hpp"
 #include "keyframe_curve_tests.hpp"
 
@@ -46,7 +51,9 @@ namespace {
 #define CHECK(cond, msg)                                                     \
   do {                                                                       \
     if (!(cond)) {                                                           \
-      std::cerr << "TEST FAILED: " << (msg) << " (" << #cond << ")\n";      \
+      std::cout.flush();                                                     \
+      std::cerr << "TEST FAILED: " << (msg) << " (" << #cond << ")\n"        \
+                << std::flush;                                               \
       return 1;                                                              \
     }                                                                        \
   } while (0)
@@ -467,8 +474,70 @@ int check_vertical_exports(VexEngine* engine, nlohmann::json timeline,
 }  // namespace
 
 int main() {
+  std::cout << std::unitbuf;
   namespace fs = std::filesystem;
   if (run_keyframe_curve_tests() != 0) return 1;
+
+  // Deterministic unit tests for GPU surface ring ownership (9.6.7.1)
+  {
+    using vexumi::SurfaceSlotState;
+    using vexumi::select_back_surface_slot;
+
+    // 1. Initial frame before any valid frame picks slot 0.
+    SurfaceSlotState slots[4]{};
+    CHECK(select_back_surface_slot(slots, 4, false, 0, -1) == 0,
+          "initial back target selects slot 0");
+
+    // 2. After publishing slot 0 and Flutter acquiring + immediately releasing
+    //    (active_readers == 0, last_acquired == 0), rapid renders must never
+    //    overwrite front OR last_acquired.
+    uint64_t seq = 1;
+    slots[0].last_used_seq = seq++;
+    int front = 0;
+    int last_acquired = 0;
+    slots[0].last_used_seq = seq++;  // acquire bump, active_readers stays 0
+    for (int iter = 0; iter < 50; ++iter) {
+      const int back =
+          select_back_surface_slot(slots, 4, true, front, last_acquired);
+      CHECK(back >= 0 && back < 4, "back slot in range");
+      CHECK(back != front, "back slot never overwrites front");
+      CHECK(back != last_acquired,
+            "back slot never overwrites last_acquired even with 0 active_readers");
+      slots[back].last_used_seq = seq++;
+      front = back;
+    }
+
+    // 3. Simultaneous active reader + last_acquired + front leaves 4th slot.
+    SurfaceSlotState busy[4] = {
+        {1, 10},  // slot 0: active reader held
+        {0, 20},  // slot 1: last_acquired (released immediately)
+        {0, 30},  // slot 2: current front
+        {0, 25},  // slot 3: free
+    };
+    CHECK(select_back_surface_slot(busy, 4, true, 2, 1) == 3,
+          "4th slot chosen when front, last_acquired, and active_reader occupy 3");
+
+    // 4. LRU avoids recently acquired previous slot when Flutter advances.
+    SurfaceSlotState lru[4] = {
+        {0, 50},  // slot 0: acquired just before current front
+        {0, 52},  // slot 1: current front & last_acquired
+        {0, 10},  // slot 2: oldest unused
+        {0, 15},  // slot 3: older unused
+    };
+    CHECK(select_back_surface_slot(lru, 4, true, 1, 1) == 2,
+          "LRU picks least recently used slot");
+
+    // 5. Fallback still protects front when all non-front slots have active readers.
+    SurfaceSlotState all_readers[4] = {
+        {1, 12},
+        {0, 40},  // front
+        {1, 8},   // oldest reader
+        {1, 15},
+    };
+    CHECK(select_back_surface_slot(all_readers, 4, true, 1, 0) == 2,
+          "fallback still protects front and chooses oldest non-front slot");
+    std::cout << "Surface ring ownership unit tests: PASS\n";
+  }
   const fs::path tmp_dir = fs::temp_directory_path() / "vexumi_tests";
   fs::create_directories(tmp_dir);
   const std::string src_mp4 = (tmp_dir / "input_fixture.mp4").string();
@@ -1049,6 +1118,77 @@ int main() {
     const double mean_error = static_cast<double>(distance) / cpu_pixels.size();
     std::cout << "Vertical CPU/D3D11 mean channel error: " << mean_error << "\n";
     CHECK(mean_error < 3.0, "vertical CPU/D3D11 pixel parity within 3 levels");
+    // Regression (9.6.7.1): Flutter immediate-release protection & cross-device
+    // GPU fence visibility. Acquire a frame and IMMEDIATELY call release_cb
+    // (as Flutter's external_texture_d3d.cc does before ANGLE samples it), then
+    // render multiple new solid/video frames; verify the released last_acquired
+    // handle is NOT overwritten while Flutter hasn't acquired a newer frame.
+    {
+      vex_engine_pause(gpu_eng);
+      vex_engine_set_preview_size(gpu_eng, 320, 180);
+      nlohmann::json bg_red = {
+          {"width", 320}, {"height", 180}, {"fpsNum", 30}, {"fpsDen", 1},
+          {"backgroundArgb", uint32_t{0xFFE02020}},
+          {"tracks", nlohmann::json::array()},
+          {"clips", nlohmann::json::array()},
+      };
+      const int notif_red = host.notified.load();
+      CHECK(vex_engine_sync_timeline_json(gpu_eng, bg_red.dump().c_str()),
+            "sync red background timeline for last_acquired protection test");
+      for (int i = 0; i < 60 && host.notified.load() <= notif_red; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      CHECK(host.notified.load() > notif_red, "red background frame published");
+
+      const VexGpuFrame* acq = host.cb(320, 180, host.ud);
+      CHECK(acq != nullptr && acq->handle != nullptr,
+            "acquire red front handle");
+      HANDLE last_acq_handle = acq->handle;
+      // Release immediately (active_readers drops to 0, mimicking Flutter).
+      if (acq->release_cb) acq->release_cb(acq->release_ctx);
+
+      // Render 8 distinct green/blue frames without calling host.cb again.
+      for (int k = 0; k < 8; ++k) {
+        nlohmann::json bg_other = bg_red;
+        bg_other["backgroundArgb"] =
+            (k % 2 == 0) ? uint32_t{0xFF20E020} : uint32_t{0xFF2020E0};
+        const int before = host.notified.load();
+        CHECK(vex_engine_sync_timeline_json(gpu_eng, bg_other.dump().c_str()),
+              "sync subsequent solid frame");
+        for (int i = 0; i < 60 && host.notified.load() <= before; ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        CHECK(host.notified.load() > before, "subsequent solid frame published");
+      }
+
+      // The previously acquired red handle must still contain red pixels on
+      // a separate D3D11 device (never overwritten despite 8 new frames).
+      std::vector<uint8_t> old_px;
+      int old_nb = 0;
+      CHECK(readback_shared_d3d11_texture_non_black(
+                last_acq_handle, 320, 180, &old_nb, &old_px),
+            "readback last_acquired shared handle after 8 renders");
+      const auto* mid_old = pixel_at(old_px, 320, 180, 0.5, 0.5);
+      CHECK(mid_old[2] > 200 && mid_old[1] < 60 && mid_old[0] < 60,
+            "last_acquired GPU surface preserved red pixels after immediate release");
+
+      // And the latest published front surface must be blue (k=7) and distinct.
+      const VexGpuFrame* cur_blue = host.cb(320, 180, host.ud);
+      CHECK(cur_blue != nullptr && cur_blue->handle != nullptr &&
+                cur_blue->handle != last_acq_handle,
+            "newest front handle differs from protected last_acquired handle");
+      std::vector<uint8_t> new_px;
+      int new_nb = 0;
+      CHECK(readback_shared_d3d11_texture_non_black(
+                cur_blue->handle, 320, 180, &new_nb, &new_px),
+            "readback latest GPU surface immediately after notification");
+      if (cur_blue->release_cb) cur_blue->release_cb(cur_blue->release_ctx);
+      const auto* mid_new = pixel_at(new_px, 320, 180, 0.5, 0.5);
+      CHECK(mid_new[0] > 200 && mid_new[1] < 60 && mid_new[2] < 60,
+            "latest GPU surface immediately visible as blue on separate D3D11 device");
+      std::cout << "D3D11 GPU fence & immediate-release ownership test: PASS\n";
+    }
+
     vex_engine_destroy(gpu_eng);
     vex_clear_global_texture_host();
     CHECK(host.unregistered.load(), "GPU texture unregistered on engine destroy");
@@ -1359,6 +1499,444 @@ int main() {
     vex_clear_global_texture_host();
     CHECK(px_host.unregistered.load(),
           "CPU pixel texture unregistered on engine destroy");
+  }
+
+  // Stage 9.6.7.2 unit tests: frame grid pacer, bounded prefetch queue, and
+  // preview-sized sws_scale conversion without stale resolution cache hits.
+  {
+    // 1. Deterministic 600-iteration frame grid test (60 fps + 59.94 fps)
+    for (const auto& fps : std::array<std::pair<int32_t, int32_t>, 2>{
+             {{60, 1}, {60000, 1001}}}) {
+      vexumi::PlaybackFrameGrid grid;
+      const int64_t t0_us = 1000000;  // arbitrary monotonic start
+      const int64_t dur_us = vexumi::frame_index_to_us(700, fps.first, fps.second);
+      grid.reset(0, fps.first, fps.second, t0_us);
+
+      int64_t sim_wall_us = t0_us;
+      int64_t total_skipped = 0;
+      for (int64_t expected = 0; expected < 600; ++expected) {
+        const auto step = grid.plan_next_frame(sim_wall_us, dur_us);
+        CHECK(!step.reached_end, "grid should not reach end before 600 frames");
+        CHECK(step.frame_index == expected,
+              "grid produces exact sequential frame indices with zero skips or repeats");
+        CHECK(step.skipped_frames == 0,
+              "grid skips 0 frames under normal OS sleep oversleep");
+        total_skipped += step.skipped_frames;
+        // Simulate OS timer oversleep between 700us and 1800us every frame.
+        const int64_t oversleep_us = 700 + ((expected * 197) % 1101);
+        sim_wall_us = std::max(sim_wall_us, step.deadline_wall_us) + oversleep_us;
+        grid.commit_frame(step.frame_index);
+      }
+      CHECK(total_skipped == 0, "zero skipped frames across 600 iterations");
+      // Next deadline must still be anchored to exact grid (no accumulated oversleep drift).
+      const auto next_step = grid.plan_next_frame(sim_wall_us, dur_us);
+      const int64_t exact_600_us =
+          vexumi::frame_index_to_us(600, fps.first, fps.second);
+      CHECK(next_step.deadline_wall_us == t0_us + exact_600_us,
+            "absolute deadlines accumulate zero sleep-oversleep drift");
+    }
+
+    // 2. Audio clock PLL lock (jitter filtering + drift tracking + snap)
+    {
+      vexumi::PlaybackFrameGrid grid;
+      const int64_t t0 = 5000000;
+      grid.reset(0, 60, 1, t0);
+      for (int i = 1; i <= 200; ++i) {
+        const int64_t wall = t0 + i * 10000LL;
+        const int64_t jitter = (i % 2 == 0) ? 600 : -600;
+        const int64_t drift = i * 5;  // +500ppm audio faster than wall
+        grid.sync_audio_clock(i * 10000LL + drift + jitter, wall);
+      }
+      const int64_t media_at_2s = grid.media_time_at(t0 + 2000000LL);
+      CHECK(std::abs(media_at_2s - (2000000LL + 1000LL)) < 500,
+            "audio PLL tracks steady clock drift within 0.5ms while filtering jitter");
+      // Large 120ms jump should snap immediately.
+      grid.sync_audio_clock(2120000LL, t0 + 2000000LL);
+      CHECK(std::abs(grid.media_time_at(t0 + 2000000LL) - 2120000LL) < 100,
+            "audio clock snap handles >50ms discontinuity");
+    }
+
+    // 3. Catchup when behind by multiple frames & EOF detection
+    {
+      vexumi::PlaybackFrameGrid grid;
+      const int64_t t0 = 100000;
+      const int64_t dur = 1000000;  // 1s = 60 frames
+      grid.reset(0, 60, 1, t0);
+      grid.commit_frame(0);  // next is frame 1 (16667us)
+      // Jump wall clock ahead to 70ms (frame 4 is at 66667us, frame 5 at 83333us)
+      const auto catchup = grid.plan_next_frame(t0 + 70000, dur);
+      CHECK(!catchup.reached_end && catchup.frame_index == 4 &&
+                catchup.skipped_frames == 3,
+            "grid skips straight to current frame when >1 frame behind");
+      grid.commit_frame(catchup.frame_index);
+      const auto eof = grid.plan_next_frame(t0 + 1050000, dur);
+      CHECK(eof.reached_end && eof.target_us == dur,
+            "grid detects end-of-timeline cleanly");
+    }
+
+    // 4. BoundedPrefetchQueue concurrency, capacity bound, and catchup jump
+    {
+      vexumi::BoundedPrefetchQueue<int> q(4);
+      const uint64_t ep = q.start_session(0);
+      std::atomic<size_t> max_seen_size{0};
+      std::thread prod([&]() {
+        uint64_t job_ep = 0;
+        int64_t frame_idx = 0;
+        while (q.wait_next_job(job_ep, frame_idx)) {
+          if (frame_idx >= 80) {
+            q.mark_eof(job_ep);
+            continue;
+          }
+          q.push(job_ep, frame_idx, frame_idx * 16667, static_cast<int>(frame_idx));
+          const size_t cur_sz = q.size();
+          size_t prev = max_seen_size.load();
+          while (cur_sz > prev && !max_seen_size.compare_exchange_weak(prev, cur_sz)) {}
+        }
+      });
+      struct ProdGuard {
+        vexumi::BoundedPrefetchQueue<int>& queue;
+        std::thread& thread;
+        ~ProdGuard() {
+          queue.shutdown();
+          if (thread.joinable()) thread.join();
+        }
+      } prod_guard{q, prod};
+
+      vexumi::BoundedPrefetchQueue<int>::Entry e{};
+      for (int64_t f = 0; f < 30; ++f) {
+        CHECK(q.pop_for_frame(ep, f, e, []() { return false; }),
+              "prefetch queue yields sequential frame");
+        CHECK(e.frame_index == f && e.payload == f,
+              "prefetch queue preserves exact frame index and payload");
+        if (f % 10 == 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      }
+      // Jump ahead from 30 to 50 (simulating catchup skip)
+      CHECK(q.pop_for_frame(ep, 50, e, []() { return false; }),
+            "prefetch queue catches up cleanly on frame jump");
+      CHECK(e.frame_index == 50 && e.payload == 50,
+            "prefetch queue skips directly to jumped frame 50");
+      CHECK(max_seen_size.load() <= 4,
+            "prefetch queue never exceeds bounded capacity of 4 frames");
+    }
+
+    // 5. Preview-size sws_scale conversion & cache resolution isolation
+    {
+      vexumi::FrameCache cache(32ULL * 1024 * 1024);
+      vexumi::VideoSourceDecoder dec(src_mp4, false, false);
+      CHECK(dec.is_open(), "open synthetic mp4 for scaled decode check");
+      auto half = dec.decode_frame_at(100000, &cache, 320, 180);
+      CHECK(half && half->width == 320 && half->height == 180,
+            "preview sws_scale decodes directly to requested 320x180 size");
+      CHECK(count_non_black_pixels(half->pixels.data(), half->pixels.size()) > 10000,
+            "preview-scaled frame is non-black");
+      // Requesting full resolution at the same timestamp must not return 320x180.
+      auto full = dec.decode_frame_at(100000, &cache, 640, 360);
+      CHECK(full && full->width == 640 && full->height == 360,
+            "full-res decode after preview decode returns 640x360 without stale cache hit");
+    }
+    std::cout << "Stage 9.6.7.2 frame grid & prefetch unit tests: PASS\n";
+  }
+
+  // Stage 9.6.7.3 unit tests: last-wins seek coalescing, abort policy, and
+  // live rapid-scrub settling without discarding finished frames.
+  {
+    // 1. SeekCoalescer state transitions (single seek, burst coalescing, exact settle)
+    vexumi::SeekCoalescer sc;
+    sc.reset(0);
+    CHECK(!sc.has_pending_work(), "fresh seek coalescer has no pending work");
+
+    // Single seek -> exact decode on first pass
+    const uint64_t g1 = sc.request_seek(500000, 1000000);
+    auto j1 = sc.begin_render(1001000);
+    CHECK(j1.has_work && j1.generation == g1 && j1.target_us == 500000 &&
+              !j1.fast_scrub,
+          "single seek schedules exact render immediately");
+    CHECK(!sc.should_abort_decode(j1.generation, j1.target_us, 1001000, 1080000),
+          "uncontested seek never aborts");
+
+    // Burst of 10 rapid seeks arrives while j1 is finishing -> j1 still publishes,
+    // then coalescer jumps straight to the last target (seek #11).
+    uint64_t last_g = g1;
+    for (int i = 1; i <= 10; ++i) {
+      last_g = sc.request_seek(500000 + i * 100000, 1001000 + i * 3000);
+    }
+    const bool more_after_j1 =
+        sc.finish_render(j1.generation, j1.target_us, true, true, 1032000);
+    CHECK(more_after_j1 && sc.rendered_generation() == g1,
+          "finished frame is recorded/published and triggers latest seek");
+
+    // Next job coalesces all 10 requests straight to 1,500,000us in fast_scrub mode.
+    auto j2 = sc.begin_render(1033000);
+    CHECK(j2.has_work && j2.generation == last_g && j2.target_us == 1500000 &&
+              j2.fast_scrub,
+          "rapid burst coalesces to latest target in fast_scrub mode");
+
+    // Fast preview publishes (exact=false) -> still needs exact settle pass!
+    const bool more_after_fast =
+        sc.finish_render(j2.generation, j2.target_us, false, true, 1045000);
+    CHECK(more_after_fast && !sc.rendered_exact(),
+          "fast_scrub publish schedules exact settle pass");
+
+    // No new seeks arrived after release -> settle pass runs exact.
+    auto j3 = sc.begin_render(1046000);
+    CHECK(j3.has_work && j3.generation == last_g && j3.target_us == 1500000 &&
+              !j3.fast_scrub,
+          "settle pass runs exact decode for final released target");
+    const bool more_after_exact =
+        sc.finish_render(j3.generation, j3.target_us, true, true, 1090000);
+    CHECK(!more_after_exact && sc.rendered_exact() && !sc.has_pending_work(),
+          "exact settle completes coalesced seek cleanly");
+
+    // 2. Interruptible decode policy for distant superseded seeks
+    const uint64_t g_old = sc.request_seek(100000, 2000000);
+    const auto j_old = sc.begin_render(2000000);
+    // Distant seek arrives 5ms later: shouldn't abort before 20ms min elapsed
+    sc.request_seek(900000, 2005000);
+    CHECK(!sc.should_abort_decode(j_old.generation, j_old.target_us, 2000000,
+                                  2010000),
+          "does not abort before 20ms minimum decode slice");
+    // Refresh last_publish_wall_us so starvation guard isn't active
+    sc.finish_render(g_old - 1, 0, true, true, 2000000);
+    CHECK(sc.should_abort_decode(j_old.generation, j_old.target_us, 2000000,
+                                 2025000),
+          "aborts superseded distant decode after 20ms");
+
+    // 3. Live engine rapid scrub test: publishes intermediate frames, zero black,
+    //    settles cleanly on final target.
+    struct ScrubHost {
+      std::mutex mu;
+      VexEngineCopyPixelFrameFn cb = nullptr;
+      void* ud = nullptr;
+      std::atomic<int> published{0};
+      std::atomic<int> black_frames{0};
+    } scrub_host;
+
+    VexHostTextureCallbacks sc_cbs{};
+    sc_cbs.host_context = &scrub_host;
+    sc_cbs.register_pixel_texture = [](void* ctx, VexEngineCopyPixelFrameFn cb,
+                                       void* ud) -> int64_t {
+      auto* h = static_cast<ScrubHost*>(ctx);
+      std::lock_guard<std::mutex> lock(h->mu);
+      h->cb = cb;
+      h->ud = ud;
+      return 88;
+    };
+    sc_cbs.unregister_texture = [](void*, int64_t) {};
+    sc_cbs.mark_frame_available = [](void* ctx, int64_t tid) -> bool {
+      if (tid != 88) return false;
+      auto* h = static_cast<ScrubHost*>(ctx);
+      std::lock_guard<std::mutex> lock(h->mu);
+      if (h->cb && h->ud) {
+        const VexPixelFrame* pf = h->cb(640, 360, h->ud);
+        if (!pf || !pf->bgra_data ||
+            count_non_black_pixels(pf->bgra_data, pf->width * pf->height * 4) <
+                50000) {
+          h->black_frames.fetch_add(1);
+        }
+        if (pf && pf->release_cb) pf->release_cb(pf->release_ctx);
+      }
+      h->published.fetch_add(1);
+      return true;
+    };
+
+    vex_set_global_texture_host(&sc_cbs);
+    VexEngine* sc_eng = vex_engine_create(640, 360, 64);
+    nlohmann::json sc_tl = {
+        {"width", 640},
+        {"height", 360},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"tracks",
+         {{{"id", "v1"},
+           {"kind", "video"},
+           {"order", 0},
+           {"muted", false},
+           {"hidden", false},
+           {"volume", 1.0}}}},
+        {"clips",
+         {{{"id", "clip_scrub"},
+           {"trackId", "v1"},
+           {"kind", "video"},
+           {"sourcePath", src_mp4},
+           {"audioSourcePath", src_mp4},
+           {"timelineStartUs", 0},
+           {"durationUs", 1800000},
+           {"sourceInUs", 0},
+           {"speed", 1.0},
+           {"volume", 0.5}}}},
+    };
+    CHECK(vex_engine_sync_timeline_json(sc_eng, sc_tl.dump().c_str()),
+          "sync timeline for rapid scrub test");
+    for (int i = 0; i < 40 && scrub_host.published.load() < 1; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    const int before_pub = scrub_host.published.load();
+    for (int k = 0; k < 40; ++k) {
+      vex_engine_seek_us(sc_eng, static_cast<int64_t>(k) * 30000);
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    const int64_t final_target_us = 1200000;
+    vex_engine_seek_us(sc_eng, final_target_us);
+
+    VexPlaybackState sc_st{};
+    for (int i = 0; i < 60; ++i) {
+      vex_engine_get_playback_state(sc_eng, &sc_st);
+      if (!sc_st.is_seeking && sc_st.seek_completed >= 1) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(!sc_st.is_seeking && sc_st.position_us == final_target_us,
+          "rapid scrub settles on exact final target");
+    CHECK(scrub_host.published.load() - before_pub >= 3,
+          "rapid scrub publishes multiple frames instead of discarding them");
+    CHECK(scrub_host.black_frames.load() == 0,
+          "rapid scrub publishes zero black frames");
+
+    vex_engine_destroy(sc_eng);
+    vex_clear_global_texture_host();
+    std::cout << "Stage 9.6.7.3 seek coalescing unit tests: PASS\n";
+  }
+
+  // Stage 9.6.7.4: Lightweight clip transform preview & non-discarding edits.
+  {
+    struct TransformHost {
+      std::atomic<int> published{0};
+      VexEngine* engine = nullptr;
+      VexEngineCopyPixelFrameFn copy_fn = nullptr;
+      void* copy_ctx = nullptr;
+    } th;
+
+    VexHostTextureCallbacks t_cbs{};
+    t_cbs.host_context = &th;
+    t_cbs.register_pixel_texture = [](void* ctx, VexEngineCopyPixelFrameFn fn,
+                                      void* fn_ctx) -> int64_t {
+      auto* h = static_cast<TransformHost*>(ctx);
+      h->copy_fn = fn;
+      h->copy_ctx = fn_ctx;
+      return 91;
+    };
+    t_cbs.mark_frame_available = [](void* ctx, int64_t) -> bool {
+      auto* h = static_cast<TransformHost*>(ctx);
+      if (h->copy_fn) {
+        const VexPixelFrame* pf = h->copy_fn(320, 180, h->copy_ctx);
+        if (pf && pf->release_cb) pf->release_cb(pf->release_ctx);
+      }
+      h->published.fetch_add(1);
+      return true;
+    };
+
+    vex_set_global_texture_host(&t_cbs);
+    VexEngine* tr_eng = vex_engine_create(320, 180, 32);
+    const nlohmann::json tr_tl = {
+        {"width", 320},
+        {"height", 180},
+        {"fpsNum", 30},
+        {"fpsDen", 1},
+        {"tracks",
+         {{{"id", "v1"},
+           {"kind", "video"},
+           {"order", 0},
+           {"muted", false},
+           {"hidden", false},
+           {"volume", 1.0}},
+          {{"id", "t1"},
+           {"kind", "text"},
+           {"order", 1},
+           {"muted", false},
+           {"hidden", false},
+           {"volume", 1.0}}}},
+        {"clips",
+         {{{"id", "clip_bg"},
+           {"trackId", "v1"},
+           {"kind", "video"},
+           {"sourcePath", src_mp4},
+           {"audioSourcePath", src_mp4},
+           {"timelineStartUs", 0},
+           {"durationUs", 1200000},
+           {"sourceInUs", 0},
+           {"speed", 1.0},
+           {"volume", 0.5}},
+          {{"id", "clip_txt"},
+           {"trackId", "t1"},
+           {"kind", "text"},
+           {"timelineStartUs", 0},
+           {"durationUs", 1200000},
+           {"transform",
+            {{"posX", 0.0},
+             {"posY", 0.0},
+             {"scaleX", 1.0},
+             {"scaleY", 1.0},
+             {"rotationDeg", 0.0},
+             {"opacity", 1.0}}},
+           {"text",
+            {{"content", "DRAG"},
+             {"fontFamily", "Segoe UI"},
+             {"fontSize", 48.0},
+             {"colorArgb", 0xFFFFFFFF}}}}}},
+    };
+    const std::string tl_json = tr_tl.dump();
+    CHECK(vex_engine_sync_timeline_json(tr_eng, tl_json.c_str()),
+          "sync timeline for transform preview test");
+
+    std::vector<uint8_t> before_px(320 * 180 * 4);
+    std::vector<uint8_t> moved_px(320 * 180 * 4);
+    std::vector<uint8_t> restored_px(320 * 180 * 4);
+    CHECK(vex_engine_render_frame_bgra(tr_eng, 200000, 320, 180,
+                                       before_px.data()),
+          "render initial frame before transform preview");
+
+    const double bad_nan[6] = {std::numeric_limits<double>::quiet_NaN(), 0, 1,
+                               1, 0, 1};
+    CHECK(!vex_engine_preview_clip_transform(tr_eng, "clip_txt", bad_nan),
+          "reject non-finite transform preview");
+    const double valid_tr[6] = {0.5, -0.35, 1.0, 1.0, 0.0, 1.0};
+    CHECK(!vex_engine_preview_clip_transform(tr_eng, "missing_clip", valid_tr),
+          "reject missing clip in transform preview");
+    CHECK(vex_engine_preview_clip_transform(tr_eng, "clip_txt", valid_tr),
+          "apply lightweight transform preview");
+    CHECK(vex_engine_render_frame_bgra(tr_eng, 200000, 320, 180,
+                                       moved_px.data()),
+          "render frame after transform preview");
+    CHECK(before_px != moved_px,
+          "transform preview visibly moves rendered text clip");
+
+    // Re-syncing the original JSON must not be skipped after preview_transform
+    // cleared last_timeline_json.
+    CHECK(vex_engine_sync_timeline_json(tr_eng, tl_json.c_str()),
+          "re-sync original JSON after transform preview");
+    CHECK(vex_engine_render_frame_bgra(tr_eng, 200000, 320, 180,
+                                       restored_px.data()),
+          "render frame after re-syncing original JSON");
+    CHECK(restored_px == before_px,
+          "original JSON restores exact pixels after transform preview");
+
+    // Rapid burst of transform previews must not discard in-flight renders.
+    for (int i = 0; i < 40 && th.published.load() < 1; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    VexPlaybackState st_before{};
+    vex_engine_get_playback_state(tr_eng, &st_before);
+    const int pub_before = th.published.load();
+    for (int k = 0; k < 30; ++k) {
+      const double tr[6] = {-0.5 + k * 0.03, 0.2, 1.0, 1.0, 0.0, 1.0};
+      CHECK(vex_engine_preview_clip_transform(tr_eng, "clip_txt", tr),
+            "rapid transform preview succeeds");
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    for (int i = 0; i < 50 && th.published.load() <= pub_before; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    VexPlaybackState st_after{};
+    vex_engine_get_playback_state(tr_eng, &st_after);
+    CHECK(th.published.load() > pub_before,
+          "rapid transform previews publish updated frames");
+    CHECK(st_after.stale_frames_dropped == st_before.stale_frames_dropped,
+          "transform previews discard zero in-flight renders");
+
+    vex_engine_destroy(tr_eng);
+    vex_clear_global_texture_host();
+    std::cout << "Stage 9.6.7.4 transform preview unit tests: PASS\n";
   }
 
   std::remove(src_mp4.c_str());

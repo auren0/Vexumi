@@ -345,6 +345,11 @@ class VexumiFfiBindings {
       bool Function(Pointer<VexEngineOpaque>, Pointer<Utf8>, Pointer<Double>)>(
     'vex_engine_preview_clip_geometry',
   );
+  late final previewClipTransform = lib.lookupFunction<
+      Bool Function(Pointer<VexEngineOpaque>, Pointer<Utf8>, Pointer<Double>),
+      bool Function(Pointer<VexEngineOpaque>, Pointer<Utf8>, Pointer<Double>)>(
+    'vex_engine_preview_clip_transform',
+  );
   final void Function(Pointer<VexEngineOpaque>, double, bool) setAudioGain;
   final EngineVoidDart play;
   final EngineVoidDart pause;

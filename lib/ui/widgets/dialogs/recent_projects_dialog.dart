@@ -11,7 +11,7 @@ class RecentProjectsDialog extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final lang = ref.watch(settingsProvider).language;
+    final lang = ref.watch(settingsProvider.select((s) => s.language));
     final s = AppStrings(lang);
     final recent = ref.watch(projectProvider).recentProjects;
     final c = VexumiColors.of(context);

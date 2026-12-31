@@ -41,12 +41,18 @@ class FrameCache {
 
   std::shared_ptr<const BgraFrame> find_nearest(const std::string& path,
                                                 int64_t target_us,
-                                                int64_t max_delta_us) {
+                                                int64_t max_delta_us,
+                                                int32_t req_width = 0,
+                                                int32_t req_height = 0) {
     std::lock_guard<std::mutex> lock(mu_);
     EntryIt best_it = lru_.end();
     int64_t best_diff = max_delta_us + 1;
     for (auto it = lru_.begin(); it != lru_.end(); ++it) {
       if (it->path != path) continue;
+      if (req_width > 0 && req_height > 0 &&
+          (it->frame->width != req_width || it->frame->height != req_height)) {
+        continue;
+      }
       int64_t diff = std::abs(it->frame->pts_us - target_us);
       if (diff <= max_delta_us && diff < best_diff) {
         best_diff = diff;
@@ -63,7 +69,7 @@ class FrameCache {
            std::shared_ptr<const BgraFrame> frame) {
     if (!frame || frame->pixels.empty()) return;
     std::lock_guard<std::mutex> lock(mu_);
-    Key key{path, bucket_key_us};
+    Key key{path, bucket_key_us, frame->width, frame->height};
     auto existing = map_.find(key);
     if (existing != map_.end()) {
       current_bytes_ -= existing->second->frame->byte_size();
@@ -80,8 +86,11 @@ class FrameCache {
   struct Key {
     std::string path;
     int64_t bucket_us;
+    int32_t width = 0;
+    int32_t height = 0;
     bool operator==(const Key& o) const {
-      return bucket_us == o.bucket_us && path == o.path;
+      return bucket_us == o.bucket_us && width == o.width &&
+             height == o.height && path == o.path;
     }
   };
 
@@ -89,7 +98,10 @@ class FrameCache {
     size_t operator()(const Key& k) const {
       size_t h1 = std::hash<std::string>{}(k.path);
       size_t h2 = std::hash<int64_t>{}(k.bucket_us);
-      return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+      size_t h3 = (static_cast<size_t>(static_cast<uint32_t>(k.width)) << 16) ^
+                  static_cast<size_t>(static_cast<uint32_t>(k.height));
+      return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)) ^
+             (h3 * 0xbf58476d1ce4e5b9ULL);
     }
   };
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../native/engine_controller.dart';
 import 'app_services_provider.dart';
@@ -106,16 +107,60 @@ class PlaybackUiState {
 class PlaybackNotifier extends Notifier<PlaybackUiState> {
   /// Isolated ValueNotifier so playback ticks only repaint playhead & timecode.
   final ValueNotifier<int> playheadUs = ValueNotifier<int>(0);
+  Ticker? _playbackTicker;
   Timer? _pollTimer;
-  int _pollTickCount = 0;
+  int? _highRefreshFrameCallbackId;
+  bool _highRefreshVsyncActive = false;
+  EnginePlaybackSnapshot? _pendingHighRefreshSnap;
+  int _lastProfilerUpdateUs = 0;
+  final Stopwatch _profilerClock = Stopwatch();
+  int? _seekFrameCallbackId;
+  int? _pendingSeekUs;
+  int? _lastDispatchedSeekUs;
+
+  @visibleForTesting
+  int debugEngineSeekCount = 0;
+
+  @visibleForTesting
+  double? debugDisplayRefreshRateOverride;
+
+  @visibleForTesting
+  bool get isUsingVsyncTicker =>
+      (_playbackTicker?.isActive ?? false) || _highRefreshVsyncActive;
+
+  @visibleForTesting
+  bool get isDemandGatedHighRefresh => _highRefreshVsyncActive;
 
   @override
   PlaybackUiState build() {
     ref.onDispose(() {
-      _pollTimer?.cancel();
+      _cancelSeekFrameCallback();
+      _stopPolling();
       playheadUs.dispose();
     });
     return PlaybackUiState();
+  }
+
+  SchedulerBinding? _tryScheduler() {
+    try {
+      return SchedulerBinding.instance;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _cancelSeekFrameCallback() {
+    final id = _seekFrameCallbackId;
+    _seekFrameCallbackId = null;
+    if (id != null) {
+      _tryScheduler()?.cancelFrameCallbackWithId(id);
+    }
+  }
+
+  void _dispatchEngineSeek(int targetUs) {
+    _lastDispatchedSeekUs = targetUs;
+    debugEngineSeekCount++;
+    ref.read(engineControllerProvider).seekUs(targetUs);
   }
 
   void selectClip(String? clipId) {
@@ -255,6 +300,7 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   }
 
   void play() {
+    flushPendingSeek();
     final engine = ref.read(engineControllerProvider);
     engine.play();
     state = state.copyWith(isPlaying: true);
@@ -262,10 +308,10 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
   }
 
   void pause() {
+    flushPendingSeek();
     final engine = ref.read(engineControllerProvider);
     engine.pause();
-    _pollTimer?.cancel();
-    _pollTimer = null;
+    _stopPolling();
     final snap = engine.readPlaybackState();
     if (engine.isNativeReady) {
       playheadUs.value = snap.positionUs;
@@ -273,17 +319,56 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     state = state.copyWith(isPlaying: false, profiler: snap);
   }
 
-  void seekUs(int targetUs) {
+  void seekUs(int targetUs, {bool immediate = false}) {
     final clamped = targetUs < 0 ? 0 : targetUs;
     // Keep scrubbing out of the Riverpod rebuild path: only the isolated
     // playhead notifier changes, so the timeline/preview widgets are not
-    // rebuilt for every mouse move. The engine coalesces seeks internally.
+    // rebuilt for every mouse move. Coalesce rapid pointer bursts to at most
+    // one engine seek per UI frame (leading edge immediate, trailing on frame).
     playheadUs.value = clamped;
-    final engine = ref.read(engineControllerProvider);
-    engine.seekUs(clamped);
+    if (immediate) {
+      _pendingSeekUs = null;
+      _cancelSeekFrameCallback();
+      _dispatchEngineSeek(clamped);
+      return;
+    }
+    final scheduler = _tryScheduler();
+    if (scheduler == null) {
+      _pendingSeekUs = null;
+      _dispatchEngineSeek(clamped);
+      return;
+    }
+    if (_seekFrameCallbackId == null) {
+      _pendingSeekUs = null;
+      _dispatchEngineSeek(clamped);
+      _seekFrameCallbackId = scheduler.scheduleFrameCallback((_) {
+        _seekFrameCallbackId = null;
+        final pending = _pendingSeekUs;
+        _pendingSeekUs = null;
+        if (pending != null && pending != _lastDispatchedSeekUs) {
+          _dispatchEngineSeek(pending);
+        }
+      });
+      scheduler.ensureVisualUpdate();
+    } else {
+      _pendingSeekUs = clamped;
+    }
+  }
+
+  /// Immediately dispatches any coalesced scrub target (e.g. on pointer release)
+  /// so the final exact frame starts decoding with zero UI-frame delay.
+  void flushPendingSeek() {
+    final pending = _pendingSeekUs;
+    _pendingSeekUs = null;
+    _cancelSeekFrameCallback();
+    if (pending != null && pending != _lastDispatchedSeekUs) {
+      _dispatchEngineSeek(pending);
+    }
   }
 
   void stepFrame(int deltaFrames, int frameDurationUs) {
+    _pendingSeekUs = null;
+    _cancelSeekFrameCallback();
     if (state.isPlaying) {
       pause();
     }
@@ -306,28 +391,133 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     }
   }
 
-  void _startPolling() {
+  void _stopPolling() {
+    _playbackTicker?.stop();
+    _playbackTicker?.dispose();
+    _playbackTicker = null;
     _pollTimer?.cancel();
-    _pollTickCount = 0;
-    _pollTimer = Timer.periodic(const Duration(milliseconds: 24), (_) {
-      final engine = ref.read(engineControllerProvider);
-      if (!engine.isNativeReady) return;
-      final snap = engine.readPlaybackState();
-      playheadUs.value = snap.positionUs;
-      if (!snap.isPlaying && state.isPlaying) {
-        _pollTimer?.cancel();
-        _pollTimer = null;
-        state = state.copyWith(isPlaying: false, profiler: snap);
+    _pollTimer = null;
+    _highRefreshVsyncActive = false;
+    _pendingHighRefreshSnap = null;
+    final cbId = _highRefreshFrameCallbackId;
+    _highRefreshFrameCallbackId = null;
+    if (cbId != null) {
+      _tryScheduler()?.cancelFrameCallbackWithId(cbId);
+    }
+    _profilerClock.stop();
+  }
+
+  double _currentDisplayRefreshRate() {
+    final override = debugDisplayRefreshRateOverride;
+    if (override != null) return override;
+    try {
+      final displays = PlatformDispatcher.instance.displays;
+      if (displays.isNotEmpty) {
+        return displays.first.refreshRate;
+      }
+    } catch (_) {}
+    return 60.0;
+  }
+
+  void _startPolling() {
+    _stopPolling();
+    _profilerClock
+      ..reset()
+      ..start();
+    _lastProfilerUpdateUs = 0;
+    if (_tryScheduler() != null) {
+      if (_currentDisplayRefreshRate() > 90.0) {
+        // High-refresh-rate displays (120–300 Hz): an unconditional Ticker
+        // forces Flutter to rasterize and SwapBuffers on every display vsync
+        // even when video positionUs has not changed, saturating ANGLE/DWM and
+        // hurting 60 fps frame pacing. Poll atomic engine state cheaply and
+        // schedule a vsync frame only when positionUs or playback state changes.
+        _highRefreshVsyncActive = true;
+        _pollTimer = Timer.periodic(
+          const Duration(milliseconds: 3),
+          (_) => _pollHighRefreshEnginePlayback(),
+        );
       } else {
-        _pollTickCount++;
-        // Avoid rebuilding Riverpod consumers at 41 Hz during playback unless
-        // the diagnostic profiler overlay is visible (throttled to ~6 Hz).
-        if (ref.read(settingsProvider).showProfiler &&
-            (_pollTickCount % 6 == 0)) {
-          state = state.copyWith(profiler: snap);
-        }
+        // Drive playhead & timecode strictly on display vsync instead of a 24 ms timer.
+        _playbackTicker = Ticker(_onPlaybackTick)..start();
+      }
+    } else {
+      // Headless unit test fallback when no Flutter SchedulerBinding is bound.
+      _pollTimer = Timer.periodic(
+        const Duration(milliseconds: 16),
+        (_) => _pollEnginePlayback(),
+      );
+    }
+  }
+
+  void _onPlaybackTick(Duration elapsed) {
+    // Skip the synchronous frame-0 anchor tick so the engine has a frame to
+    // enter playing state (and tests simulating playback via pump() aren't
+    // immediately stopped before the first frame interval elapses).
+    if (elapsed == Duration.zero) return;
+    _pollEnginePlayback();
+  }
+
+  void _pollHighRefreshEnginePlayback() {
+    if (!ref.mounted) {
+      _stopPolling();
+      return;
+    }
+    final engine = ref.read(engineControllerProvider);
+    if (!engine.isNativeReady) return;
+    final snap = engine.readPlaybackState();
+    final needsPlayhead = playheadUs.value != snap.positionUs;
+    final needsStop = !snap.isPlaying && state.isPlaying;
+    final showProfiler = ref.read(settingsProvider).showProfiler;
+    final needsProfiler = showProfiler &&
+        (_profilerClock.elapsedMicroseconds - _lastProfilerUpdateUs >= 160000);
+    if (!needsPlayhead && !needsStop && !needsProfiler) {
+      return;
+    }
+    _pendingHighRefreshSnap = snap;
+    if (_highRefreshFrameCallbackId != null) return;
+    final scheduler = _tryScheduler();
+    if (scheduler == null) {
+      _pendingHighRefreshSnap = null;
+      _commitPlaybackSnapshot(snap);
+      return;
+    }
+    _highRefreshFrameCallbackId = scheduler.scheduleFrameCallback((_) {
+      _highRefreshFrameCallbackId = null;
+      final latest = _pendingHighRefreshSnap;
+      _pendingHighRefreshSnap = null;
+      if (latest != null && ref.mounted) {
+        _commitPlaybackSnapshot(latest);
       }
     });
+    scheduler.ensureVisualUpdate();
+  }
+
+  void _pollEnginePlayback() {
+    if (!ref.mounted) {
+      _stopPolling();
+      return;
+    }
+    final engine = ref.read(engineControllerProvider);
+    if (!engine.isNativeReady) return;
+    _commitPlaybackSnapshot(engine.readPlaybackState());
+  }
+
+  void _commitPlaybackSnapshot(EnginePlaybackSnapshot snap) {
+    if (playheadUs.value != snap.positionUs) {
+      playheadUs.value = snap.positionUs;
+    }
+    if (!snap.isPlaying && state.isPlaying) {
+      _stopPolling();
+      state = state.copyWith(isPlaying: false, profiler: snap);
+    } else if (ref.read(settingsProvider).showProfiler) {
+      // Throttle diagnostic profiler overlay updates to ~6 Hz independent of vsync rate.
+      final nowUs = _profilerClock.elapsedMicroseconds;
+      if (nowUs - _lastProfilerUpdateUs >= 160000) {
+        _lastProfilerUpdateUs = nowUs;
+        state = state.copyWith(profiler: snap);
+      }
+    }
   }
 }
 

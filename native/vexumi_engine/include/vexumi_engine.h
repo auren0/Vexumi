@@ -163,6 +163,10 @@ VEXUMI_API bool vex_engine_sync_timeline_json(VexEngine* engine,
 VEXUMI_API bool vex_engine_preview_clip_geometry(VexEngine* engine,
                                                  const char* clip_id,
                                                  const double geometry[8]);
+// Transform stores 6 base values: posX, posY, scaleX, scaleY, rotationDeg, opacity.
+VEXUMI_API bool vex_engine_preview_clip_transform(VexEngine* engine,
+                                                  const char* clip_id,
+                                                  const double transform[6]);
 VEXUMI_API void vex_engine_play(VexEngine* engine);
 VEXUMI_API void vex_engine_pause(VexEngine* engine);
 VEXUMI_API void vex_engine_seek_us(VexEngine* engine, int64_t position_us);

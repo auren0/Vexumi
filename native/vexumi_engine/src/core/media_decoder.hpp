@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,6 +20,15 @@ struct SwsContext;
 
 namespace vexumi {
 
+struct VideoDecodeOptions {
+  int32_t max_width = 0;
+  int32_t max_height = 0;
+  bool fast_scrub = false;
+  std::function<bool()> should_abort = nullptr;
+  bool* out_aborted = nullptr;
+  bool* out_is_exact = nullptr;
+};
+
 class VideoSourceDecoder {
  public:
   VideoSourceDecoder(std::string path, bool is_image, bool enable_hw_accel);
@@ -34,13 +44,22 @@ class VideoSourceDecoder {
   int64_t duration_us() const { return duration_us_; }
 
   std::shared_ptr<const BgraFrame> decode_frame_at(int64_t target_us,
-                                                   FrameCache* cache);
+                                                   FrameCache* cache,
+                                                   int32_t max_width = 0,
+                                                   int32_t max_height = 0);
+
+  std::shared_ptr<const BgraFrame> decode_frame_with_options(
+      int64_t target_us,
+      FrameCache* cache,
+      const VideoDecodeOptions& options);
 
  private:
   bool open_internal(bool try_hw);
   void close_internal();
   std::shared_ptr<BgraFrame> convert_avframe_to_bgra(AVFrame* src_frame,
-                                                     int64_t pts_us);
+                                                     int64_t pts_us,
+                                                     int32_t max_width,
+                                                     int32_t max_height);
 
   std::string path_;
   bool is_image_ = false;
@@ -68,7 +87,10 @@ class VideoSourceDecoder {
   bool decoder_draining_ = false;
   int32_t sws_src_w_ = 0;
   int32_t sws_src_h_ = 0;
+  int32_t sws_dst_w_ = 0;
+  int32_t sws_dst_h_ = 0;
   int sws_src_fmt_ = -1;
+  std::vector<uint8_t> sws_temp_;
 
   std::shared_ptr<const BgraFrame> static_image_frame_;
   std::shared_ptr<const BgraFrame> last_frame_;
