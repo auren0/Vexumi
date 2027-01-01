@@ -2,6 +2,7 @@
 
 #if defined(_WIN32)
 #include <d3dcompiler.h>
+#include <dxgi1_3.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -267,6 +268,58 @@ void release_gpu_surface_ctx(void* ctx) {
 }  // namespace
 
 GpuCompositorD3D11::~GpuCompositorD3D11() { shutdown(); }
+
+void GpuCompositorD3D11::release_project_resources() {
+  std::lock_guard<std::mutex> render_lock(render_mu_);
+  if (!device_ || !ctx_) return;
+
+  for (auto& slot : upload_pool_) {
+    slot.srv.Reset();
+    slot.tex.Reset();
+    slot.cached_frame.reset();
+    slot.cached_pixels = nullptr;
+    slot.w = 0;
+    slot.h = 0;
+    slot.last_use = 0;
+  }
+  blur_out_srv_.Reset();
+  blur_out_rtv_.Reset();
+  blur_out_tex_.Reset();
+  blur_tmp_srv_.Reset();
+  blur_tmp_rtv_.Reset();
+  blur_tmp_tex_.Reset();
+  blur_w_ = 0;
+  blur_h_ = 0;
+
+  constexpr int32_t kMinSize = 64;
+  bool needs_shrink = false;
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    needs_shrink = ready_ && (width_ > kMinSize || height_ > kMinSize);
+    has_valid_frame_ = false;
+  }
+  if (needs_shrink) {
+    RenderTargetSlot min_targets[kTargetCount];
+    if (allocate_targets(kMinSize, kMinSize, min_targets)) {
+      std::lock_guard<std::mutex> state_lock(state_mu_);
+      for (int i = 0; i < kTargetCount; ++i) {
+        targets_[i] = std::move(min_targets[i]);
+      }
+      width_ = kMinSize;
+      height_ = kMinSize;
+      front_index_ = 0;
+      last_acquired_index_ = -1;
+      has_valid_frame_ = false;
+    }
+  }
+
+  ctx_->ClearState();
+  ctx_->Flush();
+  ComPtr<IDXGIDevice3> dxgi_dev3;
+  if (SUCCEEDED(device_.As(&dxgi_dev3)) && dxgi_dev3) {
+    dxgi_dev3->Trim();
+  }
+}
 
 void GpuCompositorD3D11::shutdown() {
   std::lock_guard<std::mutex> render_lock(render_mu_);

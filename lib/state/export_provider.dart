@@ -36,6 +36,16 @@ class ExportNotifier extends Notifier<EngineExportProgress> {
 
   @override
   EngineExportProgress build() {
+    ref.listen(
+      projectProvider.select((s) => (s.isEditorOpen, s.project.id)),
+      (prev, next) {
+        if (prev != null &&
+            (!next.$1 || prev.$2 != next.$2) &&
+            !state.isRunning) {
+          resetStatus();
+        }
+      },
+    );
     ref.onDispose(() {
       _pollTimer?.cancel();
     });

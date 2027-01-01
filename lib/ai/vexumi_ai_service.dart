@@ -88,7 +88,9 @@ class VexumiAiState {
     WebcamRegionConfig? webcamConfig,
     List<AiJob>? jobs,
     VideoAnalysisReport? lastAnalysis,
+    bool clearAnalysis = false,
     AiQualityMetricsReport? lastQualityMetrics,
+    bool clearQualityMetrics = false,
     AiActionPlan? pendingPlan,
     bool clearPendingPlan = false,
     List<(bool isUser, String message)>? chatLog,
@@ -113,8 +115,10 @@ class VexumiAiState {
       subtitleStylePreset: subtitleStylePreset ?? this.subtitleStylePreset,
       webcamConfig: webcamConfig ?? this.webcamConfig,
       jobs: jobs ?? this.jobs,
-      lastAnalysis: lastAnalysis ?? this.lastAnalysis,
-      lastQualityMetrics: lastQualityMetrics ?? this.lastQualityMetrics,
+      lastAnalysis: clearAnalysis ? null : (lastAnalysis ?? this.lastAnalysis),
+      lastQualityMetrics: clearQualityMetrics
+          ? null
+          : (lastQualityMetrics ?? this.lastQualityMetrics),
       pendingPlan: clearPendingPlan ? null : (pendingPlan ?? this.pendingPlan),
       chatLog: chatLog ?? this.chatLog,
       notice: clearNotice ? null : (notice ?? this.notice),
@@ -239,6 +243,14 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
     ref.listen(settingsProvider.select((s) => s.aiDisabled), (_, disabled) {
       if (disabled) _stopRunningWork();
     });
+    ref.listen(
+      projectProvider.select((s) => (s.isEditorOpen, s.project.id)),
+      (prev, next) {
+        if (prev != null && (!next.$1 || prev.$2 != next.$2)) {
+          clearProjectState();
+        }
+      },
+    );
     final cache = ref.read(sqliteCacheProvider);
     final providerRaw = cache.getSetting('ai_provider');
     final endpointRaw = cache.getSetting('ai_endpoint') ?? '';
@@ -261,6 +273,20 @@ class VexumiAiNotifier extends Notifier<VexumiAiState> {
       cloudConsentGranted: consentRaw,
       maxMonthlyBudgetUsd: budgetRaw,
       estimatedSpendUsd: spendRaw,
+    );
+  }
+
+  /// Releases project-scoped AI artifacts (analyses, auto-clip candidates,
+  /// pending action plans, and chat history) when closing or switching projects.
+  void clearProjectState() {
+    state = state.copyWith(
+      jobs: const [],
+      clearAnalysis: true,
+      clearQualityMetrics: true,
+      clearPendingPlan: true,
+      chatLog: const [],
+      clearNotice: true,
+      clearAutoClips: true,
     );
   }
 

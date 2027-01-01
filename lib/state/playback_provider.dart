@@ -319,6 +319,20 @@ class PlaybackNotifier extends Notifier<PlaybackUiState> {
     state = state.copyWith(isPlaying: false, profiler: snap);
   }
 
+  /// Releases playback timers, pending seek callbacks, clip selection, and
+  /// playhead position when closing or switching projects.
+  void resetForProjectClose() {
+    _pendingSeekUs = null;
+    _lastDispatchedSeekUs = null;
+    _cancelSeekFrameCallback();
+    _stopPolling();
+    playheadUs.value = 0;
+    state = PlaybackUiState(
+      zoomPxPerSec: state.zoomPxPerSec,
+      editTool: TimelineEditTool.select,
+    );
+  }
+
   void seekUs(int targetUs, {bool immediate = false}) {
     final clamped = targetUs < 0 ? 0 : targetUs;
     // Keep scrubbing out of the Riverpod rebuild path: only the isolated

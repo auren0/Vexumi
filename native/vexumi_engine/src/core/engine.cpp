@@ -161,6 +161,25 @@ struct VexEngine {
   std::condition_variable cv;
   std::thread render_thread;
 
+  std::mutex worker_mu;
+  std::condition_variable worker_cv;
+  int active_workers = 0;
+
+  struct ScopedWorker {
+    VexEngine* eng;
+    explicit ScopedWorker(VexEngine* e) : eng(e) {
+      std::lock_guard<std::mutex> l(eng->worker_mu);
+      ++eng->active_workers;
+    }
+    ~ScopedWorker() {
+      std::lock_guard<std::mutex> l(eng->worker_mu);
+      --eng->active_workers;
+      if (eng->active_workers == 0) {
+        eng->worker_cv.notify_all();
+      }
+    }
+  };
+
   std::mutex err_mu;
   std::string last_error;
 
@@ -372,9 +391,14 @@ struct VexEngine {
       if (is_stale()) continue;
 
       const auto dt0 = std::chrono::steady_clock::now();
-      auto layers = vexumi::gather_layers_at(
-          *cfg.snapshot, target_us, cfg.preview_w, cfg.preview_h, decoder_pool,
-          &frame_cache, text_renderer, is_stale, /*scale_to_canvas=*/true);
+      std::vector<vexumi::ResolvedLayer> layers;
+      {
+        ScopedWorker worker_guard(this);
+        layers = vexumi::gather_layers_at(
+            *cfg.snapshot, target_us, cfg.preview_w, cfg.preview_h,
+            decoder_pool, &frame_cache, text_renderer, is_stale,
+            /*scale_to_canvas=*/true);
+      }
       const auto dt1 = std::chrono::steady_clock::now();
       if (is_stale()) continue;
 
@@ -613,13 +637,17 @@ struct VexEngine {
         bool decode_aborted = false;
         bool frame_is_exact = true;
 
-        auto layers =
-            snap ? vexumi::gather_layers_at(
-                       *snap, target_us, pw, ph, decoder_pool, &frame_cache,
-                       text_renderer, should_abort_decode,
-                       /*scale_to_canvas=*/true, use_fast_scrub,
-                       &decode_aborted, &frame_is_exact)
-                 : std::vector<vexumi::ResolvedLayer>{};
+        std::vector<vexumi::ResolvedLayer> layers;
+        {
+          ScopedWorker worker_guard(this);
+          layers =
+              snap ? vexumi::gather_layers_at(
+                         *snap, target_us, pw, ph, decoder_pool, &frame_cache,
+                         text_renderer, should_abort_decode,
+                         /*scale_to_canvas=*/true, use_fast_scrub,
+                         &decode_aborted, &frame_is_exact)
+                   : std::vector<vexumi::ResolvedLayer>{};
+        }
 
         if (!decode_aborted && !is_hard_stale() && snap) {
 #if defined(_WIN32)
@@ -805,6 +833,79 @@ extern "C" VEXUMI_API void vex_engine_set_preview_size(VexEngine* engine,
   }
   engine->dirty_frame.store(true);
   engine->notify_render();
+}
+
+extern "C" VEXUMI_API void vex_engine_release_project_resources(
+    VexEngine* engine) {
+  if (!engine) return;
+  engine->is_playing.store(false);
+  engine->prefetch_queue.stop_session();
+#if defined(_WIN32)
+  engine->audio_sink.stop();
+#endif
+  {
+    std::lock_guard<std::mutex> lock(engine->clock_mu);
+    engine->playback_grid.stop();
+    engine->play_anchor_us = 0;
+    engine->last_play_target_us = 0;
+    engine->audio_base_samples = 0;
+    engine->audio_last_chunk_frames = 0;
+    engine->audio_clock_engaged = false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(engine->timeline_mu);
+    auto empty_snap = std::make_shared<vexumi::TimelineSnapshot>();
+    const uint64_t next_ver = engine->timeline_version.fetch_add(1) + 1;
+    empty_snap->version = next_ver;
+    engine->snapshot_ptr = std::move(empty_snap);
+    engine->last_timeline_json.clear();
+    engine->last_timeline_json.shrink_to_fit();
+    engine->timeline_duration_us.store(0);
+  }
+  {
+    std::lock_guard<std::mutex> lock(engine->prefetch_cfg_mu);
+    engine->prefetch_cfg.snapshot.reset();
+  }
+  {
+    std::lock_guard<std::mutex> lock(engine->seek_mu);
+    engine->seek_coalescer.reset(0);
+  }
+  engine->position_us.store(0);
+  engine->is_seeking.store(false);
+  engine->dirty_frame.store(false);
+  engine->seek_generation.fetch_add(1);
+  engine->size_generation.fetch_add(1);
+  engine->req_preview_w.store(64);
+  engine->req_preview_h.store(64);
+  engine->notify_render();
+
+  // Wait for any in-flight decode/gather pass to drop its decoder references
+  // so decoder_pool.clear() deterministically frees the shared D3D11VA device.
+  {
+    std::unique_lock<std::mutex> lock(engine->worker_mu);
+    engine->worker_cv.wait_for(lock, std::chrono::seconds(2), [engine]() {
+      return engine->active_workers == 0;
+    });
+  }
+
+  engine->frame_cache.clear();
+  engine->decoder_pool.clear();
+  engine->text_renderer.clear_cache();
+  engine->hw_decode_active.store(false);
+
+  {
+    std::lock_guard<std::mutex> lock(engine->pixel_mu);
+    std::vector<uint8_t>().swap(engine->pixel_front);
+    std::vector<uint8_t>().swap(engine->pixel_back);
+    engine->pixel_w = 0;
+    engine->pixel_h = 0;
+  }
+
+#if defined(_WIN32)
+  if (engine->gpu_active.load()) {
+    engine->gpu_compositor.release_project_resources();
+  }
+#endif
 }
 
 extern "C" VEXUMI_API bool vex_engine_sync_timeline_json(

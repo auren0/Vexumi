@@ -132,6 +132,15 @@ class EngineController {
     _bindings!.setPreviewSize(_handle, width, height);
   }
 
+  void releaseProjectResources() {
+    if (!isNativeReady) return;
+    try {
+      _bindings!.releaseProjectResources(_handle);
+    } on ArgumentError {
+      // Older DLL without release symbol.
+    }
+  }
+
   bool syncTimelineJson(String timelineJson) {
     if (!isNativeReady) return false;
     final ptr = timelineJson.toNativeUtf8();

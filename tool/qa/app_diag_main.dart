@@ -177,6 +177,7 @@ Future<void> main(List<String> args) async {
   final profileDirArg = parsed['profile-dir'] ?? '';
   final src1080 = parsed['src1080'] ?? '';
   final src4k = parsed['src4k'] ?? '';
+  final ramCycles = int.tryParse(parsed['cycles'] ?? '') ?? 5;
 
   WidgetsFlutterBinding.ensureInitialized();
   final tBindingDoneUs = DateTime.now().microsecondsSinceEpoch;
@@ -209,6 +210,7 @@ Future<void> main(List<String> args) async {
         profileDir: profileDir.path,
         src1080: src1080,
         src4k: src4k,
+        cycleCount: ramCycles,
       );
     } else {
       throw ArgumentError('Unknown mode: $mode');
@@ -479,6 +481,7 @@ Future<Map<String, Object?>> _runRamSuite({
   required String profileDir,
   required String src1080,
   required String src4k,
+  int cycleCount = 5,
 }) async {
   final cache = _IsolatedSqliteCacheService(profileDir);
   await cache.init();
@@ -748,9 +751,9 @@ Future<Map<String, Object?>> _runRamSuite({
   await Future<void>.delayed(const Duration(seconds: 2));
   stages['11_after_close_4k_project'] = _sampleMem();
 
-  // 8. Open/close 200-clip project 3x -> check cumulative leak
+  // 8. Open/close 200-clip project Nx -> check cumulative leak
   final cycles = <Map<String, Object?>>[];
-  for (var i = 1; i <= 3; i++) {
+  for (var i = 1; i <= cycleCount; i++) {
     await openProject(
       name: 'Cycle $i',
       width: 1920,

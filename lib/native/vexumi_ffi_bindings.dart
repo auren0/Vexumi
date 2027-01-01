@@ -350,6 +350,10 @@ class VexumiFfiBindings {
       bool Function(Pointer<VexEngineOpaque>, Pointer<Utf8>, Pointer<Double>)>(
     'vex_engine_preview_clip_transform',
   );
+  late final releaseProjectResources = lib.lookupFunction<
+      EngineVoidC, EngineVoidDart>(
+    'vex_engine_release_project_resources',
+  );
   final void Function(Pointer<VexEngineOpaque>, double, bool) setAudioGain;
   final EngineVoidDart play;
   final EngineVoidDart pause;

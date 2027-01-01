@@ -153,6 +153,7 @@ VEXUMI_API int64_t vex_engine_get_texture_id(VexEngine* engine);
 VEXUMI_API void vex_engine_set_preview_size(VexEngine* engine,
                                             int32_t width,
                                             int32_t height);
+VEXUMI_API void vex_engine_release_project_resources(VexEngine* engine);
 
 // Timeline sync & playback
 VEXUMI_API void vex_engine_set_audio_gain(VexEngine* engine, float gain,

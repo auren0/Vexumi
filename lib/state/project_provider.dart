@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -183,6 +184,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
   /// Active background visual generation tasks (thumbnails/waveforms).
   final Set<Future<void>> _activeVisualTasks = <Future<void>>{};
 
+  /// File path of the last saved project closed via [returnToMainMenu], so
+  /// "Return to Editor" can reopen it without retaining the heavy project
+  /// object or native resources in RAM while on the Main Menu.
+  String? _lastClosedProjectPath;
+
   @override
   ProjectState build() {
     ref.listen(
@@ -192,11 +198,33 @@ class ProjectNotifier extends Notifier<ProjectState> {
         _scheduleAutosave();
       },
     );
+    ref.listen(
+      settingsProvider.select((s) => s.previewQuality),
+      (_, _) {
+        if (state.isEditorOpen) {
+          syncPreviewSize();
+        }
+      },
+    );
     ref.onDispose(() {
       _invalidateProjectSession();
     });
     final initial = VideoProject.createDefault(id: _newId());
     return ProjectState(project: initial);
+  }
+
+  void _releaseProjectMemory({bool clearLiveImages = false}) {
+    ref.read(engineControllerProvider).releaseProjectResources();
+    ref.read(playbackProvider.notifier).resetForProjectClose();
+    try {
+      final imgCache = PaintingBinding.instance.imageCache;
+      imgCache.clear();
+      if (clearLiveImages) {
+        imgCache.clearLiveImages();
+      }
+    } catch (_) {
+      // Headless unit test without WidgetsFlutterBinding.
+    }
   }
 
   bool get _hasUnsavedChanges => _revision != _savedRevision;
@@ -336,9 +364,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
   void restoreRecovery() {
     final rec = state.recoveryProject;
     if (rec == null) return;
+    _lastClosedProjectPath = null;
     _invalidateProjectSession();
     _history.clear();
     _resetRevisionTracking();
+    _releaseProjectMemory();
     _bumpRevision();
     state = state.copyWith(
       project: state.recoveryCandidate!.isOlderThanSavedFile
@@ -350,7 +380,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
       isDirty: _hasUnsavedChanges,
       clearRecovery: true,
     );
-    _syncEngine();
+    syncPreviewSize();
     _scheduleAutosave();
   }
 
@@ -362,7 +392,14 @@ class ProjectNotifier extends Notifier<ProjectState> {
   }
 
   void openEditor() {
+    final path = _lastClosedProjectPath;
+    _lastClosedProjectPath = null;
+    if (path != null && File(path).existsSync()) {
+      unawaited(openProject(path));
+      return;
+    }
     state = state.copyWith(isEditorOpen: true, clearError: true);
+    syncPreviewSize();
   }
 
   Future<void> returnToMainMenu() async {
@@ -375,10 +412,22 @@ class ProjectNotifier extends Notifier<ProjectState> {
           : await _queueWrite(() => _writeRecovery(token, id));
       if (!saved || !_isSessionValid(token, id)) return;
     }
+    final closedPath = state.project.filePath;
     _invalidateProjectSession();
+    _history.clear();
+    _resetRevisionTracking();
+    _lastClosedProjectPath = closedPath;
+    _releaseProjectMemory(clearLiveImages: true);
     final recent = ref.read(sqliteCacheProvider).getRecentProjects();
     state = state.copyWith(
+      project: VideoProject.createDefault(id: _newId()),
       isEditorOpen: false,
+      canUndo: false,
+      canRedo: false,
+      isDirty: false,
+      isImporting: false,
+      generatingProxyIds: const {},
+      resetAutosave: true,
       recentProjects: recent,
       clearError: true,
     );
@@ -444,12 +493,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
         return false;
       }
     }
+    _lastClosedProjectPath = null;
     _invalidateProjectSession();
     _history.clear();
     _resetRevisionTracking();
+    _releaseProjectMemory();
     final playback = ref.read(playbackProvider.notifier);
-    playback.pause();
-    playback.selectClip(null);
     state = state.copyWith(
       project: saved,
       isEditorOpen: true,
@@ -473,9 +522,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
     bool asDraft = false,
   }) {
     _projectOpenRequest++;
+    _lastClosedProjectPath = null;
     _invalidateProjectSession();
     _history.clear();
     _resetRevisionTracking();
+    _releaseProjectMemory();
     final id = _newId();
     final cache = ref.read(sqliteCacheProvider);
     final defaultPath = cache.defaultProjectFilePath(id);
@@ -502,10 +553,7 @@ class ProjectNotifier extends Notifier<ProjectState> {
       isDirty: _hasUnsavedChanges,
       clearError: true,
     );
-    ref.read(playbackProvider.notifier).pause();
-    ref.read(playbackProvider.notifier).selectClip(null);
-    ref.read(playbackProvider.notifier).seekUs(0);
-    _syncEngine();
+    syncPreviewSize();
 
     if (!asDraft) {
       unawaited(saveProject(expectedSession: _projectSessionToken));
@@ -549,9 +597,11 @@ class ProjectNotifier extends Notifier<ProjectState> {
         request != _projectOpenRequest || saved == null) {
       return;
     }
+    _lastClosedProjectPath = null;
     _invalidateProjectSession();
     _history.clear();
     _resetRevisionTracking();
+    _releaseProjectMemory();
     if (folderId != null && folderId.isNotEmpty) {
       cache.moveProjectToFolder(saved.id, folderId);
     }
@@ -566,9 +616,6 @@ class ProjectNotifier extends Notifier<ProjectState> {
       projectFolders: cache.getProjectFolders(),
       clearError: true,
     );
-    ref.read(playbackProvider.notifier).pause();
-    ref.read(playbackProvider.notifier).selectClip(null);
-    ref.read(playbackProvider.notifier).seekUs(0);
     syncPreviewSize();
   }
 
@@ -589,10 +636,12 @@ class ProjectNotifier extends Notifier<ProjectState> {
           request != _projectOpenRequest) {
         return;
       }
+      _lastClosedProjectPath = null;
       _invalidateProjectSession();
       final openedSession = _projectSessionToken;
       _history.clear();
       _resetRevisionTracking();
+      _releaseProjectMemory();
       state = state.copyWith(
         project: loaded,
         resetAutosave: true,
@@ -603,9 +652,6 @@ class ProjectNotifier extends Notifier<ProjectState> {
         recentProjects: ref.read(sqliteCacheProvider).getRecentProjects(),
         clearError: true,
       );
-      ref.read(playbackProvider.notifier).pause();
-      ref.read(playbackProvider.notifier).selectClip(null);
-      ref.read(playbackProvider.notifier).seekUs(0);
       syncPreviewSize();
 
       // Regenerate derived visuals (thumbnails/waveforms) in the background
