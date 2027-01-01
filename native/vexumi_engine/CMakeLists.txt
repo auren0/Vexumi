@@ -97,14 +97,27 @@ add_custom_command(TARGET vexumi_engine POST_BUILD
 )
 
 # Standalone C++ test suite
-add_executable(vexumi_engine_tests
+set(VEXUMI_TEST_SOURCES
   tests/engine_tests.cpp
   tests/keyframe_curve_tests.cpp
   src/core/audio_mixer.cpp
+  src/core/compositor_cpu.cpp
   src/core/media_decoder.cpp
   src/core/timeline_model.cpp
 )
+if(WIN32)
+  list(APPEND VEXUMI_TEST_SOURCES
+    src/platform/windows/gpu_compositor_d3d11.cpp
+    src/platform/windows/text_renderer_win.cpp
+  )
+endif()
+add_executable(vexumi_engine_tests ${VEXUMI_TEST_SOURCES})
 target_link_libraries(vexumi_engine_tests PRIVATE vexumi_engine ${FFMPEG_LIBS})
+if(WIN32)
+  target_link_libraries(vexumi_engine_tests PRIVATE
+    d3d11 dxgi d3dcompiler d2d1 dwrite windowscodecs ole32 uuid
+  )
+endif()
 target_include_directories(vexumi_engine_tests PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src"

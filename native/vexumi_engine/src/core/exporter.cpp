@@ -4,8 +4,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,6 +33,10 @@ extern "C" {
 #include "rational_time.hpp"
 #include "text_renderer.hpp"
 #include "timeline_model.hpp"
+
+#if defined(_WIN32)
+#include "platform/windows/gpu_compositor_d3d11.hpp"
+#endif
 
 struct VexExportJob {
   std::atomic<int32_t> state{0};  // 0=idle,1=running,2=done,3=cancelled,4=failed
@@ -70,7 +77,14 @@ void set_error(VexExportJob* job, const std::string& msg) {
   job->error_message = msg;
 }
 
-AVPixelFormat choose_video_pix_fmt(const AVCodec* codec) {
+bool is_env_flag_enabled(const char* name) {
+  const char* val = std::getenv(name);
+  if (!val || !val[0]) return false;
+  return std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
+         std::strcmp(val, "TRUE") == 0;
+}
+
+AVPixelFormat choose_video_pix_fmt(const AVCodec* codec, bool prefer_nv12) {
   const enum AVPixelFormat* fmts = nullptr;
 #if LIBAVCODEC_VERSION_MAJOR >= 61
   int count = 0;
@@ -78,17 +92,21 @@ AVPixelFormat choose_video_pix_fmt(const AVCodec* codec) {
                                    0, reinterpret_cast<const void**>(&fmts),
                                    &count) >= 0 &&
       fmts && count > 0) {
+    const AVPixelFormat first_choice =
+        prefer_nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    const AVPixelFormat second_choice =
+        prefer_nv12 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
     for (int i = 0; i < count; ++i) {
-      if (fmts[i] == AV_PIX_FMT_YUV420P) return AV_PIX_FMT_YUV420P;
+      if (fmts[i] == first_choice) return first_choice;
     }
     for (int i = 0; i < count; ++i) {
-      if (fmts[i] == AV_PIX_FMT_NV12) return AV_PIX_FMT_NV12;
+      if (fmts[i] == second_choice) return second_choice;
     }
     return fmts[0];
   }
 #endif
   (void)fmts;
-  return AV_PIX_FMT_YUV420P;
+  return prefer_nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
 }
 
 AVSampleFormat choose_audio_sample_fmt(const AVCodec* codec) {
@@ -119,6 +137,7 @@ bool try_open_video_encoder(const char* name,
                             int32_t fps_den,
                             int32_t bitrate_kbps,
                             bool global_header,
+                            bool prefer_nv12,
                             const AVCodec** out_codec,
                             AVCodecContext** out_ctx) {
   const AVCodec* codec = avcodec_find_encoder_by_name(name);
@@ -130,7 +149,7 @@ bool try_open_video_encoder(const char* name,
   ctx->height = height;
   ctx->time_base = AVRational{fps_den, fps_num};
   ctx->framerate = AVRational{fps_num, fps_den};
-  ctx->pix_fmt = choose_video_pix_fmt(codec);
+  ctx->pix_fmt = choose_video_pix_fmt(codec, prefer_nv12);
   ctx->bit_rate = static_cast<int64_t>(bitrate_kbps) * 1000LL;
   ctx->gop_size = std::max(1, fps_num / std::max(1, fps_den));
   ctx->max_b_frames = 0;
@@ -195,21 +214,44 @@ bool flush_encoder(AVFormatContext* fmt_ctx,
   return true;
 }
 
-void run_export_job(VexExportJob* job) {
-  const auto start_clock = std::chrono::steady_clock::now();
-  job->state.store(1);
+enum class ExportAttemptResult {
+  Succeeded,
+  Cancelled,
+  Failed,
+  DeviceLost,
+  RetryNextEncoder,
+};
 
-  // Ensure even dimensions for H.264 / YUV420P
+ExportAttemptResult run_export_attempt(
+    VexExportJob* job,
+    bool allow_gpu,
+    size_t start_candidate_index,
+    const std::chrono::steady_clock::time_point& start_clock,
+    size_t* out_used_candidate_index) {
+  // Ensure even dimensions for H.264 / NV12 / YUV420P (identical to reference)
   const int32_t out_w = std::max(16, job->width & ~1);
   const int32_t out_h = std::max(16, job->height & ~1);
+
+#if defined(_WIN32)
+  vexumi::GpuCompositorD3D11 gpu_compositor;
+  bool use_gpu = false;
+  if (allow_gpu) {
+    use_gpu = gpu_compositor.init_offscreen_export(out_w, out_h);
+  }
+#else
+  (void)allow_gpu;
+  const bool use_gpu = false;
+#endif
 
   AVFormatContext* fmt_ctx = nullptr;
   if (avformat_alloc_output_context2(&fmt_ctx, nullptr, "mp4",
                                      job->output_path.c_str()) < 0 ||
       !fmt_ctx) {
     set_error(job, "Failed to allocate MP4 output format context");
-    job->state.store(4);
-    return;
+#if defined(_WIN32)
+    gpu_compositor.shutdown();
+#endif
+    return ExportAttemptResult::Failed;
   }
 
   const bool global_header =
@@ -229,19 +271,25 @@ void run_export_job(VexExportJob* job) {
   const AVCodec* v_codec = nullptr;
   AVCodecContext* v_ctx = nullptr;
   std::string chosen_v_name;
-  for (const char* name : candidates) {
+  size_t chosen_idx = candidates.size();
+  for (size_t idx = start_candidate_index; idx < candidates.size(); ++idx) {
+    const char* name = candidates[idx];
     if (try_open_video_encoder(name, out_w, out_h, job->fps_num, job->fps_den,
-                               job->video_bitrate_kbps, global_header, &v_codec,
-                               &v_ctx)) {
+                               job->video_bitrate_kbps, global_header,
+                               /*prefer_nv12=*/use_gpu, &v_codec, &v_ctx)) {
       chosen_v_name = name;
+      chosen_idx = idx;
       break;
     }
   }
+  if (out_used_candidate_index) *out_used_candidate_index = chosen_idx;
   if (!v_ctx) {
     set_error(job, "No compatible LGPL H.264/MPEG4 video encoder available");
     avformat_free_context(fmt_ctx);
-    job->state.store(4);
-    return;
+#if defined(_WIN32)
+    gpu_compositor.shutdown();
+#endif
+    return ExportAttemptResult::Failed;
   }
 
   {
@@ -255,8 +303,10 @@ void run_export_job(VexExportJob* job) {
     set_error(job, "Failed to initialize output video stream");
     avcodec_free_context(&v_ctx);
     avformat_free_context(fmt_ctx);
-    job->state.store(4);
-    return;
+#if defined(_WIN32)
+    gpu_compositor.shutdown();
+#endif
+    return ExportAttemptResult::Failed;
   }
   v_stream->time_base = v_ctx->time_base;
 
@@ -304,8 +354,10 @@ void run_export_job(VexExportJob* job) {
       if (a_ctx) avcodec_free_context(&a_ctx);
       avcodec_free_context(&v_ctx);
       avformat_free_context(fmt_ctx);
-      job->state.store(4);
-      return;
+#if defined(_WIN32)
+      gpu_compositor.shutdown();
+#endif
+      return ExportAttemptResult::Failed;
     }
   }
 
@@ -315,12 +367,15 @@ void run_export_job(VexExportJob* job) {
     av_dict_free(&mux_opts);
     set_error(job, "Failed to write MP4 header");
     if (!(fmt_ctx->oformat->flags & AVFMT_NOFILE)) avio_closep(&fmt_ctx->pb);
+    std::remove(job->output_path.c_str());
     if (a_swr) swr_free(&a_swr);
     if (a_ctx) avcodec_free_context(&a_ctx);
     avcodec_free_context(&v_ctx);
     avformat_free_context(fmt_ctx);
-    job->state.store(4);
-    return;
+#if defined(_WIN32)
+    gpu_compositor.shutdown();
+#endif
+    return ExportAttemptResult::Failed;
   }
   av_dict_free(&mux_opts);
 
@@ -329,20 +384,43 @@ void run_export_job(VexExportJob* job) {
       1, vexumi::us_to_frame_index(dur_us, job->fps_num, job->fps_den));
   job->total_frames.store(total_frames);
 
-  SwsContext* sws = sws_getContext(out_w, out_h, AV_PIX_FMT_BGRA, out_w, out_h,
-                                   v_ctx->pix_fmt, SWS_BILINEAR, nullptr,
-                                   nullptr, nullptr);
+  const bool gpu_direct_nv12 = use_gpu && (v_ctx->pix_fmt == AV_PIX_FMT_NV12);
+  const bool gpu_direct_yuv420p =
+      use_gpu && (v_ctx->pix_fmt == AV_PIX_FMT_YUV420P);
+  const bool gpu_needs_sws =
+      use_gpu && !gpu_direct_nv12 && !gpu_direct_yuv420p;
+
+  SwsContext* sws = nullptr;
+  if (!use_gpu) {
+    sws = sws_getContext(out_w, out_h, AV_PIX_FMT_BGRA, out_w, out_h,
+                         v_ctx->pix_fmt, SWS_BILINEAR, nullptr, nullptr,
+                         nullptr);
+  } else if (gpu_needs_sws) {
+    sws = sws_getContext(out_w, out_h, AV_PIX_FMT_NV12, out_w, out_h,
+                         v_ctx->pix_fmt, SWS_BILINEAR, nullptr, nullptr,
+                         nullptr);
+  }
+
   AVFrame* v_frame = av_frame_alloc();
   v_frame->format = v_ctx->pix_fmt;
   v_frame->width = out_w;
   v_frame->height = out_h;
   av_frame_get_buffer(v_frame, 32);
 
+  AVFrame* nv12_tmp_frame = nullptr;
+  if (gpu_needs_sws) {
+    nv12_tmp_frame = av_frame_alloc();
+    nv12_tmp_frame->format = AV_PIX_FMT_NV12;
+    nv12_tmp_frame->width = out_w;
+    nv12_tmp_frame->height = out_h;
+    av_frame_get_buffer(nv12_tmp_frame, 32);
+  }
+
   AVPacket* pkt = av_packet_alloc();
-  vexumi::MediaDecoderPool export_pool(false);  // Software decode in export for reliability
+  vexumi::MediaDecoderPool export_pool(false);  // Multithreaded SW decode
   vexumi::FrameCache export_cache(192ULL * 1024 * 1024);
   vexumi::TextRenderer export_text;
-  vexumi::CompositorCpu compositor;
+  vexumi::CompositorCpu cpu_compositor;
   vexumi::AudioMixer audio_mixer;
   std::vector<uint8_t> bgra_buf;
 
@@ -362,49 +440,38 @@ void run_export_job(VexExportJob* job) {
   }
   std::vector<float> audio_interleaved(static_cast<size_t>(a_frame_samples) * 2);
 
-  bool failed = false;
-  for (int64_t fi = 0; fi < total_frames; ++fi) {
-    if (job->cancel_requested.load()) break;
+  ExportAttemptResult attempt_result = ExportAttemptResult::Succeeded;
 
-    const int64_t frame_t_us =
-        vexumi::frame_index_to_us(fi, job->fps_num, job->fps_den);
-    if (!compositor.render_frame(job->snapshot, frame_t_us, out_w, out_h,
-                                 export_pool, &export_cache, export_text,
-                                 bgra_buf)) {
-      set_error(job, "Compositor render failure during export");
-      failed = true;
-      break;
-    }
+  auto encode_video_and_audio_for_frame =
+      [&](AVFrame* frame, int64_t fi, vexumi::MediaDecoderPool& a_pool,
+          vexumi::AudioMixer& a_mixer, ExportAttemptResult& out_res) -> bool {
+    frame->pts = fi;
 
-    av_frame_make_writable(v_frame);
-    const uint8_t* src_slices[4] = {bgra_buf.data(), nullptr, nullptr, nullptr};
-    int src_strides[4] = {out_w * 4, 0, 0, 0};
-    sws_scale(sws, src_slices, src_strides, 0, out_h, v_frame->data,
-              v_frame->linesize);
-    v_frame->pts = fi;
-
-    if (avcodec_send_frame(v_ctx, v_frame) < 0) {
+    if (avcodec_send_frame(v_ctx, frame) < 0) {
+      if (fi == 0 && chosen_idx + 1 < candidates.size()) {
+        out_res = ExportAttemptResult::RetryNextEncoder;
+        return false;
+      }
       set_error(job, "Video encoder send_frame failed");
-      failed = true;
-      break;
+      out_res = ExportAttemptResult::Failed;
+      return false;
     }
     while (true) {
       int r = avcodec_receive_packet(v_ctx, pkt);
       if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
       if (r < 0) {
         set_error(job, "Video encoder receive_packet failed");
-        failed = true;
-        break;
+        out_res = ExportAttemptResult::Failed;
+        return false;
       }
       if (write_encoder_packet(fmt_ctx, v_ctx, v_stream, pkt) < 0) {
         av_packet_unref(pkt);
         set_error(job, "Failed writing video packet to MP4");
-        failed = true;
-        break;
+        out_res = ExportAttemptResult::Failed;
+        return false;
       }
       av_packet_unref(pkt);
     }
-    if (failed) break;
 
     // Interleave matching audio up to this frame's end timestamp
     if (a_ctx && a_frame && a_swr) {
@@ -416,8 +483,8 @@ void run_export_job(VexExportJob* job) {
       while (next_audio_sample < target_audio_sample) {
         int64_t chunk_start_us =
             (next_audio_sample * 1000000LL) / vexumi::AudioMixer::kSampleRate;
-        audio_mixer.mix_block(job->snapshot, chunk_start_us, a_frame_samples,
-                              export_pool, audio_interleaved.data());
+        a_mixer.mix_block(job->snapshot, chunk_start_us, a_frame_samples,
+                          a_pool, audio_interleaved.data());
         av_frame_make_writable(a_frame);
         const uint8_t* in_planes[1] = {
             reinterpret_cast<const uint8_t*>(audio_interleaved.data())};
@@ -430,17 +497,16 @@ void run_export_job(VexExportJob* job) {
             if (r == AVERROR(EAGAIN) || r == AVERROR_EOF || r < 0) break;
             if (write_encoder_packet(fmt_ctx, a_ctx, a_stream, pkt) < 0) {
               set_error(job, "Failed writing audio packet to MP4");
-              failed = true;
+              out_res = ExportAttemptResult::Failed;
             }
             av_packet_unref(pkt);
-            if (failed) break;
+            if (out_res != ExportAttemptResult::Succeeded) break;
           }
         }
         next_audio_sample += a_frame_samples;
-        if (failed) break;
+        if (out_res != ExportAttemptResult::Succeeded) return false;
       }
     }
-    if (failed) break;
 
     job->current_frame.store(fi + 1);
     job->progress.store(static_cast<double>(fi + 1) /
@@ -449,36 +515,338 @@ void run_export_job(VexExportJob* job) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start_clock)
             .count());
+    return true;
+  };
+
+#if defined(_WIN32)
+  if (use_gpu) {
+    struct PendingGpuSlot {
+      int slot_idx = 0;
+      int64_t frame_idx = 0;
+    };
+    struct ReadyEncodeFrame {
+      AVFrame* frame = nullptr;
+      int64_t frame_idx = 0;
+    };
+    constexpr int kRingSize = vexumi::GpuCompositorD3D11::kExportRingSize;
+    constexpr int kInFlightDepth = kRingSize - 1;  // 3 frames in flight, 4 staging slots
+    constexpr int kEncodePoolSize = 4;
+
+    std::vector<AVFrame*> frame_pool;
+    frame_pool.reserve(kEncodePoolSize);
+    std::deque<AVFrame*> free_frames;
+    std::deque<ReadyEncodeFrame> ready_frames;
+    bool pool_ok = true;
+    for (int i = 0; i < kEncodePoolSize; ++i) {
+      AVFrame* f = av_frame_alloc();
+      if (!f) {
+        pool_ok = false;
+        break;
+      }
+      f->format = v_ctx->pix_fmt;
+      f->width = out_w;
+      f->height = out_h;
+      if (av_frame_get_buffer(f, 32) < 0) {
+        av_frame_free(&f);
+        pool_ok = false;
+        break;
+      }
+      frame_pool.push_back(f);
+      free_frames.push_back(f);
+    }
+
+    if (!pool_ok) {
+      for (AVFrame* f : frame_pool) av_frame_free(&f);
+      set_error(job, "Failed allocating GPU export encode frame pool");
+      attempt_result = ExportAttemptResult::Failed;
+    } else {
+      std::mutex q_mu;
+      std::condition_variable q_cv;
+      bool producer_done = false;
+      bool encoder_stopped = false;
+      ExportAttemptResult encode_result = ExportAttemptResult::Succeeded;
+
+      std::thread encode_thread([&]() {
+        vexumi::MediaDecoderPool audio_pool(false);
+        vexumi::AudioMixer enc_audio_mixer;
+        while (true) {
+          ReadyEncodeFrame item{};
+          {
+            std::unique_lock<std::mutex> lock(q_mu);
+            q_cv.wait(lock, [&]() {
+              return !ready_frames.empty() || producer_done ||
+                     job->cancel_requested.load();
+            });
+            if (job->cancel_requested.load()) {
+              encode_result = ExportAttemptResult::Cancelled;
+              encoder_stopped = true;
+              q_cv.notify_all();
+              return;
+            }
+            if (ready_frames.empty()) {
+              encoder_stopped = true;
+              q_cv.notify_all();
+              return;
+            }
+            item = ready_frames.front();
+            ready_frames.pop_front();
+          }
+
+          ExportAttemptResult res = ExportAttemptResult::Succeeded;
+          const bool ok = encode_video_and_audio_for_frame(
+              item.frame, item.frame_idx, audio_pool, enc_audio_mixer, res);
+          {
+            std::lock_guard<std::mutex> lock(q_mu);
+            free_frames.push_back(item.frame);
+            if (!ok) {
+              encode_result = res;
+              encoder_stopped = true;
+              q_cv.notify_all();
+              return;
+            }
+          }
+          q_cv.notify_all();
+        }
+      });
+
+      std::deque<PendingGpuSlot> pending;
+      int next_slot = 0;
+
+      auto drain_one = [&]() -> bool {
+        if (pending.empty()) return true;
+        const PendingGpuSlot item = pending.front();
+        pending.pop_front();
+
+        AVFrame* dst_frame = nullptr;
+        {
+          std::unique_lock<std::mutex> lock(q_mu);
+          q_cv.wait(lock, [&]() {
+            return !free_frames.empty() || encoder_stopped ||
+                   job->cancel_requested.load();
+          });
+          if (job->cancel_requested.load()) {
+            attempt_result = ExportAttemptResult::Cancelled;
+            return false;
+          }
+          if (encoder_stopped) {
+            attempt_result = encode_result;
+            return false;
+          }
+          dst_frame = free_frames.front();
+          free_frames.pop_front();
+        }
+
+        av_frame_make_writable(dst_frame);
+        bool device_lost = false;
+        bool read_ok = false;
+        if (gpu_direct_nv12) {
+          read_ok = gpu_compositor.readback_export_slot_nv12(
+              item.slot_idx, dst_frame->data[0], dst_frame->linesize[0],
+              dst_frame->data[1], dst_frame->linesize[1], &device_lost);
+        } else if (gpu_direct_yuv420p) {
+          read_ok = gpu_compositor.readback_export_slot_yuv420p(
+              item.slot_idx, dst_frame->data[0], dst_frame->linesize[0],
+              dst_frame->data[1], dst_frame->linesize[1], dst_frame->data[2],
+              dst_frame->linesize[2], &device_lost);
+        } else if (nv12_tmp_frame && sws) {
+          av_frame_make_writable(nv12_tmp_frame);
+          read_ok = gpu_compositor.readback_export_slot_nv12(
+              item.slot_idx, nv12_tmp_frame->data[0],
+              nv12_tmp_frame->linesize[0], nv12_tmp_frame->data[1],
+              nv12_tmp_frame->linesize[1], &device_lost);
+          if (read_ok) {
+            sws_scale(sws, nv12_tmp_frame->data, nv12_tmp_frame->linesize, 0,
+                      out_h, dst_frame->data, dst_frame->linesize);
+          }
+        }
+        if (!read_ok) {
+          {
+            std::lock_guard<std::mutex> lock(q_mu);
+            free_frames.push_back(dst_frame);
+          }
+          q_cv.notify_all();
+          if (device_lost) {
+            attempt_result = ExportAttemptResult::DeviceLost;
+          } else {
+            set_error(job, "GPU staging readback failed during export");
+            attempt_result = ExportAttemptResult::Failed;
+          }
+          return false;
+        }
+
+        {
+          std::lock_guard<std::mutex> lock(q_mu);
+          ready_frames.push_back(ReadyEncodeFrame{dst_frame, item.frame_idx});
+        }
+        q_cv.notify_all();
+        return true;
+      };
+
+      for (int64_t fi = 0; fi < total_frames; ++fi) {
+        if (job->cancel_requested.load()) {
+          attempt_result = ExportAttemptResult::Cancelled;
+          break;
+        }
+
+        const int64_t frame_t_us =
+            vexumi::frame_index_to_us(fi, job->fps_num, job->fps_den);
+        auto layers = vexumi::gather_layers_at(
+            job->snapshot, frame_t_us, out_w, out_h, export_pool, &export_cache,
+            export_text);
+
+        bool device_lost = false;
+        if (!gpu_compositor.submit_export_frame_nv12(
+                layers, job->snapshot.background_argb, next_slot,
+                &device_lost)) {
+          if (device_lost) {
+            attempt_result = ExportAttemptResult::DeviceLost;
+          } else {
+            set_error(job, "GPU compositor render failure during export");
+            attempt_result = ExportAttemptResult::Failed;
+          }
+          break;
+        }
+
+        pending.push_back(PendingGpuSlot{next_slot, fi});
+        next_slot = (next_slot + 1) % kRingSize;
+
+        if (static_cast<int>(pending.size()) >= kInFlightDepth) {
+          if (!drain_one()) break;
+        }
+      }
+
+      while (attempt_result == ExportAttemptResult::Succeeded &&
+             !pending.empty()) {
+        if (job->cancel_requested.load()) {
+          attempt_result = ExportAttemptResult::Cancelled;
+          break;
+        }
+        if (!drain_one()) break;
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(q_mu);
+        producer_done = true;
+      }
+      q_cv.notify_all();
+      encode_thread.join();
+
+      if (attempt_result == ExportAttemptResult::Succeeded &&
+          encode_result != ExportAttemptResult::Succeeded) {
+        attempt_result = encode_result;
+      }
+      for (AVFrame* f : frame_pool) {
+        av_frame_free(&f);
+      }
+    }
+  } else
+#endif
+  {
+    for (int64_t fi = 0; fi < total_frames; ++fi) {
+      if (job->cancel_requested.load()) {
+        attempt_result = ExportAttemptResult::Cancelled;
+        break;
+      }
+
+      const int64_t frame_t_us =
+          vexumi::frame_index_to_us(fi, job->fps_num, job->fps_den);
+      if (!cpu_compositor.render_frame(job->snapshot, frame_t_us, out_w, out_h,
+                                       export_pool, &export_cache, export_text,
+                                       bgra_buf)) {
+        set_error(job, "Compositor render failure during export");
+        attempt_result = ExportAttemptResult::Failed;
+        break;
+      }
+
+      av_frame_make_writable(v_frame);
+      const uint8_t* src_slices[4] = {bgra_buf.data(), nullptr, nullptr,
+                                      nullptr};
+      int src_strides[4] = {out_w * 4, 0, 0, 0};
+      sws_scale(sws, src_slices, src_strides, 0, out_h, v_frame->data,
+                v_frame->linesize);
+
+      if (!encode_video_and_audio_for_frame(v_frame, fi, export_pool,
+                                            audio_mixer, attempt_result)) {
+        break;
+      }
+    }
   }
 
-  if (!failed && !job->cancel_requested.load()) {
+  if (attempt_result == ExportAttemptResult::Succeeded &&
+      !job->cancel_requested.load()) {
     if (!flush_encoder(fmt_ctx, v_ctx, v_stream) ||
         (a_ctx && !flush_encoder(fmt_ctx, a_ctx, a_stream)) ||
         av_write_trailer(fmt_ctx) < 0) {
       set_error(job, "Failed finalizing exported MP4");
-      failed = true;
+      attempt_result = ExportAttemptResult::Failed;
     }
+  } else if (job->cancel_requested.load()) {
+    attempt_result = ExportAttemptResult::Cancelled;
   }
 
   if (a_frame) av_frame_free(&a_frame);
   if (a_swr) swr_free(&a_swr);
   if (a_ctx) avcodec_free_context(&a_ctx);
   av_packet_free(&pkt);
+  if (nv12_tmp_frame) av_frame_free(&nv12_tmp_frame);
   av_frame_free(&v_frame);
-  sws_freeContext(sws);
+  if (sws) sws_freeContext(sws);
   avcodec_free_context(&v_ctx);
   if (!(fmt_ctx->oformat->flags & AVFMT_NOFILE)) avio_closep(&fmt_ctx->pb);
   avformat_free_context(fmt_ctx);
+#if defined(_WIN32)
+  gpu_compositor.shutdown();
+#endif
+
+  if (attempt_result != ExportAttemptResult::Succeeded) {
+    std::remove(job->output_path.c_str());
+  }
+  return attempt_result;
+}
+
+void run_export_job(VexExportJob* job) {
+  const auto start_clock = std::chrono::steady_clock::now();
+  job->state.store(1);
+
+  bool allow_gpu = !is_env_flag_enabled("VEXUMI_EXPORT_FORCE_CPU");
+  size_t start_candidate = 0;
+  ExportAttemptResult result = ExportAttemptResult::Failed;
+
+  while (true) {
+    size_t used_candidate = 0;
+    result = run_export_attempt(job, allow_gpu, start_candidate, start_clock,
+                                &used_candidate);
+    if (result == ExportAttemptResult::DeviceLost && allow_gpu &&
+        !job->cancel_requested.load()) {
+      // Safe mid-export D3D11 device-lost recovery: partial file was removed
+      // and GPU resources were released; restart cleanly on CPU fallback path.
+      allow_gpu = false;
+      start_candidate = 0;
+      job->current_frame.store(0);
+      job->progress.store(0.0);
+      continue;
+    }
+    if (result == ExportAttemptResult::RetryNextEncoder &&
+        !job->cancel_requested.load()) {
+      start_candidate = used_candidate + 1;
+      job->current_frame.store(0);
+      job->progress.store(0.0);
+      continue;
+    }
+    break;
+  }
 
   job->elapsed_ms.store(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - start_clock)
           .count());
 
-  if (job->cancel_requested.load()) {
+  if (result == ExportAttemptResult::Cancelled ||
+      job->cancel_requested.load()) {
     std::remove(job->output_path.c_str());
     job->state.store(3);
-  } else if (failed) {
+  } else if (result != ExportAttemptResult::Succeeded) {
+    std::remove(job->output_path.c_str());
     job->state.store(4);
   } else {
     job->progress.store(1.0);

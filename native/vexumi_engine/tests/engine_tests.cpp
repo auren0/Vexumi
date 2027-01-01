@@ -1,6 +1,7 @@
 #include "vexumi_engine.h"
 
 #include "core/audio_mixer.hpp"
+#include "core/compositor.hpp"
 #include "core/media_decoder.hpp"
 #include "core/playback_grid.hpp"
 #include "core/prefetch_queue.hpp"
@@ -8,6 +9,9 @@
 #include "core/surface_ring_policy.hpp"
 #include "core/timeline_model.hpp"
 #include "keyframe_curve_tests.hpp"
+#if defined(_WIN32)
+#include "platform/windows/gpu_compositor_d3d11.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1938,6 +1942,257 @@ int main() {
     vex_clear_global_texture_host();
     std::cout << "Stage 9.6.7.4 transform preview unit tests: PASS\n";
   }
+
+  // Stage 9.6.9.1: GPU BGRA->NV12 shader accuracy, GPU/CPU compositor parity,
+  // and CPU fallback export tests.
+#if defined(_WIN32)
+  {
+    // 1. BGRA -> NV12 shader test on known colors vs libswscale (tolerance <= 1)
+    struct NamedRgb {
+      const char* name;
+      uint8_t r, g, b;
+    };
+    const NamedRgb kColors[] = {
+        {"black", 0, 0, 0},       {"white", 255, 255, 255},
+        {"red", 255, 0, 0},       {"green", 0, 255, 0},
+        {"blue", 0, 0, 255},      {"yellow", 255, 255, 0},
+        {"cyan", 0, 255, 255},    {"magenta", 255, 0, 255},
+        {"gray128", 128, 128, 128}, {"yellow253", 253, 253, 0},
+        {"red253", 253, 0, 0},    {"green254", 0, 254, 0},
+    };
+    const int32_t kBlockW = 16;
+    const int32_t kW = static_cast<int32_t>(std::size(kColors)) * kBlockW;
+    const int32_t kH = 16;
+    std::vector<uint8_t> bgra(static_cast<size_t>(kW) * kH * 4, 255);
+    for (size_t ci = 0; ci < std::size(kColors); ++ci) {
+      for (int32_t y = 0; y < kH; ++y) {
+        for (int32_t x = 0; x < kBlockW; ++x) {
+          const size_t off =
+              (static_cast<size_t>(y) * kW + ci * kBlockW + x) * 4;
+          bgra[off + 0] = kColors[ci].b;
+          bgra[off + 1] = kColors[ci].g;
+          bgra[off + 2] = kColors[ci].r;
+          bgra[off + 3] = 255;
+        }
+      }
+    }
+
+    vexumi::GpuCompositorD3D11 gpu;
+    CHECK(gpu.init_offscreen_export(kW, kH),
+          "init offscreen D3D11 export compositor for NV12 shader test");
+
+    std::vector<uint8_t> gpu_y(static_cast<size_t>(kW) * kH, 0);
+    std::vector<uint8_t> gpu_uv(static_cast<size_t>(kW) * (kH / 2), 0);
+    CHECK(gpu.convert_bgra_to_nv12(bgra.data(), kW, kH, gpu_y.data(), kW,
+                                   gpu_uv.data(), kW),
+          "run GPU BGRA->NV12 shader");
+
+    // Reference via libswscale SWS_BILINEAR (exact same path as 9.6.7 export)
+    SwsContext* sws = sws_getContext(kW, kH, AV_PIX_FMT_BGRA, kW, kH,
+                                     AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr,
+                                     nullptr, nullptr);
+    CHECK(sws != nullptr, "create reference sws_scale BGRA->NV12 context");
+    std::vector<uint8_t> ref_y(static_cast<size_t>(kW) * kH, 0);
+    std::vector<uint8_t> ref_uv(static_cast<size_t>(kW) * (kH / 2), 0);
+    const uint8_t* src_s[4] = {bgra.data(), nullptr, nullptr, nullptr};
+    int src_ls[4] = {kW * 4, 0, 0, 0};
+    uint8_t* dst_s[4] = {ref_y.data(), ref_uv.data(), nullptr, nullptr};
+    int dst_ls[4] = {kW, kW, 0, 0};
+    sws_scale(sws, src_s, src_ls, 0, kH, dst_s, dst_ls);
+    sws_freeContext(sws);
+
+    int max_y_diff = 0, max_u_diff = 0, max_v_diff = 0;
+    for (size_t ci = 0; ci < std::size(kColors); ++ci) {
+      const int32_t cx = static_cast<int32_t>(ci) * kBlockW + kBlockW / 2;
+      const int32_t cy = kH / 2;
+      const int gy = gpu_y[static_cast<size_t>(cy) * kW + cx];
+      const int ry = ref_y[static_cast<size_t>(cy) * kW + cx];
+      const size_t uv_off =
+          static_cast<size_t>(cy / 2) * kW + static_cast<size_t>(cx / 2) * 2;
+      const int gu = gpu_uv[uv_off + 0], ru = ref_uv[uv_off + 0];
+      const int gv = gpu_uv[uv_off + 1], rv = ref_uv[uv_off + 1];
+      max_y_diff = std::max(max_y_diff, std::abs(gy - ry));
+      max_u_diff = std::max(max_u_diff, std::abs(gu - ru));
+      max_v_diff = std::max(max_v_diff, std::abs(gv - rv));
+      if (gy != ry || gu != ru || gv != rv) {
+        std::cout << "  NV12 color " << kColors[ci].name
+                  << ": GPU=(" << gy << "," << gu << "," << gv << ")"
+                  << " REF=(" << ry << "," << ru << "," << rv << ")\n";
+      }
+      CHECK(std::abs(gy - ry) <= 1 && std::abs(gu - ru) <= 1 &&
+                std::abs(gv - rv) <= 1,
+            "BGRA->NV12 shader matches libswscale within +/-1 on known colors");
+    }
+    gpu.shutdown();
+    std::cout << "Stage 9.6.9.1 BGRA->NV12 shader test: PASS (max diff Y="
+              << max_y_diff << " U=" << max_u_diff << " V=" << max_v_diff
+              << ")\n";
+
+    // 2. GPU vs CPU compositor parity (color FX, blur, crop, transform, alpha)
+    {
+      constexpr int32_t kPW = 320, kPH = 180;
+      auto make_grad = [](int32_t w, int32_t h, uint8_t alpha) {
+        auto f = std::make_shared<vexumi::BgraFrame>();
+        f->width = w;
+        f->height = h;
+        f->pixels.resize(static_cast<size_t>(w) * h * 4);
+        for (int32_t y = 0; y < h; ++y) {
+          for (int32_t x = 0; x < w; ++x) {
+            const size_t o = (static_cast<size_t>(y) * w + x) * 4;
+            f->pixels[o + 0] = static_cast<uint8_t>((x * 255) / std::max(1, w - 1));
+            f->pixels[o + 1] = static_cast<uint8_t>((y * 255) / std::max(1, h - 1));
+            f->pixels[o + 2] = static_cast<uint8_t>(((x + y) * 127) / std::max(1, w + h - 2));
+            f->pixels[o + 3] = alpha;
+          }
+        }
+        return f;
+      };
+      vexumi::TimelineClip bg_clip;
+      bg_clip.id = "bg";
+      bg_clip.effects.brightness = 0.04;
+      bg_clip.effects.contrast = 1.08;
+      bg_clip.effects.saturation = 1.12;
+      bg_clip.effects.blur_radius = 6.0;
+
+      vexumi::TimelineClip fg_clip;
+      fg_clip.id = "fg";
+      fg_clip.crop = {0.1, 0.1, 0.1, 0.1};
+      fg_clip.transform.pos_x = 0.15;
+      fg_clip.transform.pos_y = -0.1;
+      fg_clip.transform.scale_x = 0.5;
+      fg_clip.transform.scale_y = 0.5;
+      fg_clip.transform.rotation_deg = 5.0;
+      fg_clip.transform.opacity = 0.75;
+
+      std::vector<vexumi::ResolvedLayer> layers;
+      layers.push_back(vexumi::ResolvedLayer{
+          &bg_clip, make_grad(kPW, kPH, 255), 1.0, 0.95, bg_clip.transform});
+      layers.push_back(vexumi::ResolvedLayer{
+          &fg_clip, make_grad(160, 90, 220), 0.75, 1.0, fg_clip.transform});
+
+      vexumi::CompositorCpu cpu_comp;
+      std::vector<uint8_t> cpu_bgra;
+      CHECK(cpu_comp.composite_layers(layers, kPW, kPH, cpu_bgra, 0xFF102030),
+            "CPU composite parity frame");
+
+      vexumi::GpuCompositorD3D11 gpu_comp;
+      CHECK(gpu_comp.init_offscreen_export(kPW, kPH),
+            "GPU init for parity frame");
+      std::vector<uint8_t> gpu_bgra;
+      CHECK(gpu_comp.composite_export_bgra(layers, 0xFF102030, gpu_bgra),
+            "GPU composite parity frame");
+      gpu_comp.shutdown();
+
+      CHECK(cpu_bgra.size() == gpu_bgra.size(), "GPU/CPU BGRA buffer sizes match");
+      double sum_abs = 0.0;
+      int over_2 = 0;
+      const size_t total_px = static_cast<size_t>(kPW) * kPH;
+      for (size_t i = 0; i < total_px; ++i) {
+        const int db = std::abs(int(gpu_bgra[i * 4 + 0]) - int(cpu_bgra[i * 4 + 0]));
+        const int dg = std::abs(int(gpu_bgra[i * 4 + 1]) - int(cpu_bgra[i * 4 + 1]));
+        const int dr = std::abs(int(gpu_bgra[i * 4 + 2]) - int(cpu_bgra[i * 4 + 2]));
+        sum_abs += (db + dg + dr) / 3.0;
+        if (db > 2 || dg > 2 || dr > 2) ++over_2;
+      }
+      const double mean_abs = sum_abs / static_cast<double>(total_px);
+      const double pct_over_2 = (100.0 * over_2) / static_cast<double>(total_px);
+      std::cout << "Stage 9.6.9.1 GPU/CPU composite parity: mean_abs=" << mean_abs
+                << " pct(|diff|>2)=" << pct_over_2 << "%\n";
+      CHECK(mean_abs < 0.6 && pct_over_2 < 1.0,
+            "GPU compositor closely matches CPU compositor on FX+blur+crop+rot+alpha");
+
+      // Also check full-HD text clip parity with fractional posY
+      vexumi::TextRenderer tr;
+      vexumi::TimelineClip txt_clip;
+      txt_clip.id = "t_200";
+      txt_clip.kind = vexumi::ClipKind::Text;
+      txt_clip.transform.pos_y = -0.412;
+      txt_clip.text.content = "200 Clips Benchmark";
+      txt_clip.text.font_family = "Segoe UI";
+      txt_clip.text.font_size = 60.0;
+      txt_clip.text.color_argb = 0xFFFFFFFF;
+      txt_clip.text.shadow_enabled = true;
+      txt_clip.text.shadow_color_argb = 0xCC000000;
+      txt_clip.text.shadow_offset_x = 2.0;
+      txt_clip.text.shadow_offset_y = 3.0;
+      txt_clip.text.stroke_enabled = true;
+      txt_clip.text.stroke_color_argb = 0xFF101828;
+      txt_clip.text.stroke_width = 2.5;
+      txt_clip.text.animation = "fadeIn";
+      auto txt_frame = tr.render(txt_clip.text, 1920, 1080, 1000000);
+      CHECK(txt_frame != nullptr, "render 1080p text clip for parity test");
+      std::vector<vexumi::ResolvedLayer> tlayers;
+      tlayers.push_back(vexumi::ResolvedLayer{
+          &txt_clip, txt_frame, 1.0, 1.0, txt_clip.transform});
+      std::vector<uint8_t> tcpu, tgpu;
+      CHECK(cpu_comp.composite_layers(tlayers, 1920, 1080, tcpu, 0xFF283C96),
+            "CPU composite text parity");
+      vexumi::GpuCompositorD3D11 tg;
+      CHECK(tg.init_offscreen_export(1920, 1080) &&
+                tg.composite_export_bgra(tlayers, 0xFF283C96, tgpu),
+            "GPU composite text parity");
+      tg.shutdown();
+      int tmax = 0, tover2 = 0;
+      for (size_t i = 0; i < 1920ULL * 1080ULL; ++i) {
+        int db = std::abs(int(tgpu[i * 4 + 0]) - int(tcpu[i * 4 + 0]));
+        int dg = std::abs(int(tgpu[i * 4 + 1]) - int(tcpu[i * 4 + 1]));
+        int dr = std::abs(int(tgpu[i * 4 + 2]) - int(tcpu[i * 4 + 2]));
+        int m = std::max({db, dg, dr});
+        if (m > tmax) tmax = m;
+        if (m > 2) ++tover2;
+      }
+      std::cout << "Stage 9.6.9.1 Text 1080p parity: max_diff=" << tmax
+                << " count(|diff|>2)=" << tover2 << "\n";
+    }
+
+    // 3. Forced CPU fallback export & small-project GPU vs CPU export parity
+    {
+      const std::string gpu_mp4 = (tmp_dir / "parity_gpu.mp4").string();
+      const std::string cpu_mp4 = (tmp_dir / "parity_cpu.mp4").string();
+      std::remove(gpu_mp4.c_str());
+      std::remove(cpu_mp4.c_str());
+
+      auto run_one_export = [&](const std::string& path, bool force_cpu) -> bool {
+        _putenv_s("VEXUMI_EXPORT_FORCE_CPU", force_cpu ? "1" : "0");
+        nlohmann::json spec = {
+            {"outputPath", path}, {"width", 640}, {"height", 360},
+            {"fpsNum", 30}, {"fpsDen", 1}, {"videoBitrateKbps", 2500},
+            {"audioBitrateKbps", 128}, {"preferredEncoder", "auto"},
+            {"timeline", tl},
+        };
+        VexExportJob* j = vex_export_start(nullptr, spec.dump().c_str());
+        if (!j) return false;
+        VexExportStatus s{};
+        for (int k = 0; k < 600; ++k) {
+          vex_export_poll(j, &s);
+          if (s.state >= 2) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        vex_export_destroy(j);
+        _putenv_s("VEXUMI_EXPORT_FORCE_CPU", "");
+        return s.state == 2;
+      };
+
+      CHECK(run_one_export(gpu_mp4, false), "GPU small-project export succeeds");
+      CHECK(run_one_export(cpu_mp4, true), "Forced CPU fallback export succeeds");
+
+      VexMediaInfo gi{}, ci{};
+      CHECK(vex_probe_media(gpu_mp4.c_str(), &gi) &&
+                vex_probe_media(cpu_mp4.c_str(), &ci),
+            "probe GPU and CPU fallback exports");
+      CHECK(gi.width == ci.width && gi.height == ci.height &&
+                gi.has_video == 1 && ci.has_video == 1 &&
+                gi.has_audio == 1 && ci.has_audio == 1 &&
+                std::abs(gi.duration_us - ci.duration_us) <= 2000,
+            "GPU and CPU fallback exports match dimensions and duration");
+      CHECK(has_synced_streams(gpu_mp4) && has_synced_streams(cpu_mp4),
+            "both GPU and CPU fallback exports keep A/V sync");
+      std::remove(gpu_mp4.c_str());
+      std::remove(cpu_mp4.c_str());
+      std::cout << "Stage 9.6.9.1 CPU fallback & small-project parity test: PASS\n";
+    }
+  }
+#endif
 
   std::remove(src_mp4.c_str());
   std::remove(proxy_mp4.c_str());

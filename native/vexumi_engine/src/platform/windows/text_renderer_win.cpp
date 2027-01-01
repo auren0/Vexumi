@@ -302,24 +302,23 @@ std::shared_ptr<const BgraFrame> TextRenderer::rasterize_impl(
           frame->pixels.resize(static_cast<size_t>(canvas_width) *
                                static_cast<size_t>(canvas_height) * 4);
           for (int32_t y = 0; y < canvas_height; ++y) {
-            const uint8_t* src_row = ptr + static_cast<size_t>(y) * stride;
-            uint8_t* dst_row =
-                frame->pixels.data() + static_cast<size_t>(y) * canvas_width * 4;
+            const uint32_t* src32 = reinterpret_cast<const uint32_t*>(
+                ptr + static_cast<size_t>(y) * stride);
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(
+                frame->pixels.data() +
+                static_cast<size_t>(y) * canvas_width * 4);
             for (int32_t x = 0; x < canvas_width; ++x) {
-              uint8_t b = src_row[x * 4 + 0];
-              uint8_t g = src_row[x * 4 + 1];
-              uint8_t r = src_row[x * 4 + 2];
-              uint8_t a = src_row[x * 4 + 3];
-              // Un-premultiply PBGRA -> straight BGRA for unified compositor pipeline
-              if (a > 0 && a < 255) {
-                b = static_cast<uint8_t>(std::min(255, (b * 255) / a));
-                g = static_cast<uint8_t>(std::min(255, (g * 255) / a));
-                r = static_cast<uint8_t>(std::min(255, (r * 255) / a));
+              const uint32_t px = src32[x];
+              const uint32_t a = px >> 24;
+              if (a == 0 || a == 255) {
+                dst32[x] = px;
+                continue;
               }
-              dst_row[x * 4 + 0] = b;
-              dst_row[x * 4 + 1] = g;
-              dst_row[x * 4 + 2] = r;
-              dst_row[x * 4 + 3] = a;
+              // Un-premultiply PBGRA -> straight BGRA for unified compositor pipeline
+              const uint32_t b = std::min<uint32_t>(255, ((px & 0xFF) * 255) / a);
+              const uint32_t g = std::min<uint32_t>(255, (((px >> 8) & 0xFF) * 255) / a);
+              const uint32_t r = std::min<uint32_t>(255, (((px >> 16) & 0xFF) * 255) / a);
+              dst32[x] = b | (g << 8) | (r << 16) | (a << 24);
             }
           }
           result = std::move(frame);
