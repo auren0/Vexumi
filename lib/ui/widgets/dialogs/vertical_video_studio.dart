@@ -1223,6 +1223,7 @@ class _VerticalVideoStudioState extends ConsumerState<_VerticalVideoStudio> {
         ? Image.file(
             File(thumbnail),
             fit: BoxFit.contain,
+            cacheWidth: 720,
             errorBuilder: (_, _, _) => const SizedBox.shrink(),
           )
         : Center(

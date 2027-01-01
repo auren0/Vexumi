@@ -18,8 +18,17 @@ import 'ui/shell/editor_workspace.dart';
 import 'ui/shell/main_menu_screen.dart';
 import 'ui/widgets/dialogs/publish_queue_view.dart';
 
+void configureVexumiImageCache() {
+  try {
+    final cache = PaintingBinding.instance.imageCache;
+    cache.maximumSize = 150;
+    cache.maximumSizeBytes = 48 << 20;
+  } catch (_) {}
+}
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  configureVexumiImageCache();
   runApp(const ProviderScope(child: VexumiApp()));
 }
 
@@ -198,6 +207,7 @@ class _AppRootShellState extends ConsumerState<AppRootShell> {
   @override
   void initState() {
     super.initState();
+    configureVexumiImageCache();
     ref.listenManual(publishQueueProvider, (_, next) => _notifyQueue(next));
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: _handleExitRequested,

@@ -556,7 +556,12 @@ class _ProposalCard extends StatelessWidget {
               width: 96,
               height: 60,
               child: hasThumb
-                  ? Image.file(thumbFile, fit: BoxFit.cover)
+                  ? Image.file(
+                      thumbFile,
+                      fit: BoxFit.cover,
+                      cacheWidth: 192,
+                      cacheHeight: 120,
+                    )
                   : Container(
                       color: c.surface,
                       child: Icon(

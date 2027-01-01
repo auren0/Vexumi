@@ -1671,7 +1671,11 @@ class _ProjectCardGridState extends State<_ProjectCardGrid> {
                       fit: StackFit.expand,
                       children: [
                         if (hasThumb)
-                          Image.file(thumbFile, fit: BoxFit.cover)
+                          Image.file(
+                            thumbFile,
+                            fit: BoxFit.cover,
+                            cacheWidth: 480,
+                          )
                         else
                           Container(
                             color: c.surfaceElevated,
@@ -1938,7 +1942,12 @@ class _ProjectCardListTileState extends State<_ProjectCardListTile> {
                     width: 76,
                     height: 46,
                     child: hasThumb
-                        ? Image.file(thumbFile, fit: BoxFit.cover)
+                        ? Image.file(
+                            thumbFile,
+                            fit: BoxFit.cover,
+                            cacheWidth: 160,
+                            cacheHeight: 96,
+                          )
                         : Container(
                             color: c.surfaceElevated,
                             child: Icon(

@@ -3907,6 +3907,7 @@ class _TimelineClipWidgetState extends State<_TimelineClipWidget> {
                     thumbFile,
                     fit: BoxFit.cover,
                     repeat: ImageRepeat.repeatX,
+                    cacheHeight: 116,
                   ),
                 ),
               if (peaks.isNotEmpty && widthPx > 28)

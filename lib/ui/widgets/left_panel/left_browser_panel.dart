@@ -707,7 +707,11 @@ class _MediaAssetTile extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 if (hasThumb)
-                  Image.file(thumbFile, fit: BoxFit.cover)
+                  Image.file(
+                    thumbFile,
+                    fit: BoxFit.cover,
+                    cacheWidth: 320,
+                  )
                 else
                   Container(
                     color: c.background,
