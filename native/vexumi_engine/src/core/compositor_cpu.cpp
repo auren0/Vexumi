@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <string_view>
+#include <thread>
 #include <tuple>
 
 namespace vexumi {
@@ -324,94 +325,126 @@ bool CompositorCpu::composite_layers(const std::vector<ResolvedLayer>& layers,
     const double crop_cx = crop_l + crop_w * 0.5;
     const double crop_cy = crop_t + crop_h * 0.5;
 
-    for (int32_t dy = min_y; dy <= max_y; ++dy) {
-      const double rel_y = (dy + 0.5) - cy;
-      uint8_t* drow = out_bgra.data() + static_cast<size_t>(dy) * out_width * 4;
+    auto render_rows = [&](int32_t y_start, int32_t y_end_inclusive) {
+      for (int32_t dy = y_start; dy <= y_end_inclusive; ++dy) {
+        const double rel_y = (dy + 0.5) - cy;
+        uint8_t* drow = out_bgra.data() + static_cast<size_t>(dy) * out_width * 4;
 
-      for (int32_t dx = min_x; dx <= max_x; ++dx) {
-        const double rel_x = (dx + 0.5) - cx;
-        const double rx = rel_x * cos_r - rel_y * sin_r;
-        const double ry = rel_x * sin_r + rel_y * cos_r;
+        for (int32_t dx = min_x; dx <= max_x; ++dx) {
+          const double rel_x = (dx + 0.5) - cx;
+          const double rx = rel_x * cos_r - rel_y * sin_r;
+          const double ry = rel_x * sin_r + rel_y * cos_r;
 
-        double src_x = crop_cx + rx * inv_scale_x;
-        double src_y = crop_cy + ry * inv_scale_y;
-        if (src_x < crop_l || src_x >= crop_l + crop_w ||
-            src_y < crop_t || src_y >= crop_t + crop_h) {
-          continue;
+          double src_x = crop_cx + rx * inv_scale_x;
+          double src_y = crop_cy + ry * inv_scale_y;
+          if (src_x < crop_l || src_x >= crop_l + crop_w ||
+              src_y < crop_t || src_y >= crop_t + crop_h) {
+            continue;
+          }
+          if (clip.placement.enabled) {
+            const double pad_x = std::min(0.5, crop_w * 0.5);
+            const double pad_y = std::min(0.5, crop_h * 0.5);
+            src_x = std::clamp(src_x, crop_l + pad_x, crop_l + pad_x + (crop_w - 2 * pad_x));
+            src_y = std::clamp(src_y, crop_t + pad_y, crop_t + pad_y + (crop_h - 2 * pad_y));
+          }
+
+          // Bilinear sample
+          const int32_t ix0 = std::clamp(static_cast<int32_t>(std::floor(src_x - 0.5)), 0, sw - 1);
+          const int32_t iy0 = std::clamp(static_cast<int32_t>(std::floor(src_y - 0.5)), 0, sh - 1);
+          const int32_t ix1 = std::min(ix0 + 1, sw - 1);
+          const int32_t iy1 = std::min(iy0 + 1, sh - 1);
+          const double fx = std::clamp((src_x - 0.5) - ix0, 0.0, 1.0);
+          const double fy = std::clamp((src_y - 0.5) - iy0, 0.0, 1.0);
+
+          const uint8_t* p00 = spix + (static_cast<size_t>(iy0) * sw + ix0) * 4;
+          const uint8_t* p10 = spix + (static_cast<size_t>(iy0) * sw + ix1) * 4;
+          const uint8_t* p01 = spix + (static_cast<size_t>(iy1) * sw + ix0) * 4;
+          const uint8_t* p11 = spix + (static_cast<size_t>(iy1) * sw + ix1) * 4;
+
+          const double w00 = (1.0 - fx) * (1.0 - fy);
+          const double w10 = fx * (1.0 - fy);
+          const double w01 = (1.0 - fx) * fy;
+          const double w11 = fx * fy;
+
+          double b = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+          double g = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+          double r = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+          double a = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) / 255.0;
+
+          a *= layer.effective_opacity;
+          if (a <= 0.002) continue;
+
+          if (has_color_fx) {
+            // Normalize [0..1]
+            double rn = r / 255.0;
+            double gn = g / 255.0;
+            double bn = b / 255.0;
+
+            // Contrast around 0.5 + Brightness
+            rn = (rn - 0.5) * clip.effects.contrast + 0.5 + clip.effects.brightness;
+            gn = (gn - 0.5) * clip.effects.contrast + 0.5 + clip.effects.brightness;
+            bn = (bn - 0.5) * clip.effects.contrast + 0.5 + clip.effects.brightness;
+
+            // Saturation & Grayscale
+            double luma = 0.2126 * rn + 0.7152 * gn + 0.0722 * bn;
+            double sat = clip.effects.saturation * (1.0 - clip.effects.grayscale);
+            rn = luma + (rn - luma) * sat;
+            gn = luma + (gn - luma) * sat;
+            bn = luma + (bn - luma) * sat;
+
+            // Fade to/from black
+            rn *= layer.fade_black_factor;
+            gn *= layer.fade_black_factor;
+            bn *= layer.fade_black_factor;
+
+            r = std::clamp(rn, 0.0, 1.0) * 255.0;
+            g = std::clamp(gn, 0.0, 1.0) * 255.0;
+            b = std::clamp(bn, 0.0, 1.0) * 255.0;
+          }
+
+          if (a >= 0.998) {
+            drow[dx * 4 + 0] = clamp_u8(b);
+            drow[dx * 4 + 1] = clamp_u8(g);
+            drow[dx * 4 + 2] = clamp_u8(r);
+            drow[dx * 4 + 3] = 255;
+          } else {
+            const double inv_a = 1.0 - a;
+            drow[dx * 4 + 0] = clamp_u8(b * a + drow[dx * 4 + 0] * inv_a);
+            drow[dx * 4 + 1] = clamp_u8(g * a + drow[dx * 4 + 1] * inv_a);
+            drow[dx * 4 + 2] = clamp_u8(r * a + drow[dx * 4 + 2] * inv_a);
+            drow[dx * 4 + 3] = 255;
+          }
         }
-        if (clip.placement.enabled) {
-          const double pad_x = std::min(0.5, crop_w * 0.5);
-          const double pad_y = std::min(0.5, crop_h * 0.5);
-          src_x = std::clamp(src_x, crop_l + pad_x, crop_l + pad_x + (crop_w - 2 * pad_x));
-          src_y = std::clamp(src_y, crop_t + pad_y, crop_t + pad_y + (crop_h - 2 * pad_y));
-        }
+      }
+    };
 
-        // Bilinear sample
-        const int32_t ix0 = std::clamp(static_cast<int32_t>(std::floor(src_x - 0.5)), 0, sw - 1);
-        const int32_t iy0 = std::clamp(static_cast<int32_t>(std::floor(src_y - 0.5)), 0, sh - 1);
-        const int32_t ix1 = std::min(ix0 + 1, sw - 1);
-        const int32_t iy1 = std::min(iy0 + 1, sh - 1);
-        const double fx = std::clamp((src_x - 0.5) - ix0, 0.0, 1.0);
-        const double fy = std::clamp((src_y - 0.5) - iy0, 0.0, 1.0);
+    const int32_t row_count = max_y - min_y + 1;
+    const int64_t area =
+        static_cast<int64_t>(row_count) * static_cast<int64_t>(max_x - min_x + 1);
+    const unsigned int hw_threads = std::thread::hardware_concurrency();
+    const int32_t stripe_threads =
+        (row_count >= 64 && area >= 65536 && hw_threads > 1)
+            ? std::min<int32_t>(8, static_cast<int32_t>(hw_threads))
+            : 1;
 
-        const uint8_t* p00 = spix + (static_cast<size_t>(iy0) * sw + ix0) * 4;
-        const uint8_t* p10 = spix + (static_cast<size_t>(iy0) * sw + ix1) * 4;
-        const uint8_t* p01 = spix + (static_cast<size_t>(iy1) * sw + ix0) * 4;
-        const uint8_t* p11 = spix + (static_cast<size_t>(iy1) * sw + ix1) * 4;
-
-        const double w00 = (1.0 - fx) * (1.0 - fy);
-        const double w10 = fx * (1.0 - fy);
-        const double w01 = (1.0 - fx) * fy;
-        const double w11 = fx * fy;
-
-        double b = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
-        double g = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
-        double r = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
-        double a = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11) / 255.0;
-
-        a *= layer.effective_opacity;
-        if (a <= 0.002) continue;
-
-        if (has_color_fx) {
-          // Normalize [0..1]
-          double rn = r / 255.0;
-          double gn = g / 255.0;
-          double bn = b / 255.0;
-
-          // Contrast around 0.5 + Brightness
-          rn = (rn - 0.5) * clip.effects.contrast + 0.5 + clip.effects.brightness;
-          gn = (gn - 0.5) * clip.effects.contrast + 0.5 + clip.effects.brightness;
-          bn = (bn - 0.5) * clip.effects.contrast + 0.5 + clip.effects.brightness;
-
-          // Saturation & Grayscale
-          double luma = 0.2126 * rn + 0.7152 * gn + 0.0722 * bn;
-          double sat = clip.effects.saturation * (1.0 - clip.effects.grayscale);
-          rn = luma + (rn - luma) * sat;
-          gn = luma + (gn - luma) * sat;
-          bn = luma + (bn - luma) * sat;
-
-          // Fade to/from black
-          rn *= layer.fade_black_factor;
-          gn *= layer.fade_black_factor;
-          bn *= layer.fade_black_factor;
-
-          r = std::clamp(rn, 0.0, 1.0) * 255.0;
-          g = std::clamp(gn, 0.0, 1.0) * 255.0;
-          b = std::clamp(bn, 0.0, 1.0) * 255.0;
-        }
-
-        if (a >= 0.998) {
-          drow[dx * 4 + 0] = clamp_u8(b);
-          drow[dx * 4 + 1] = clamp_u8(g);
-          drow[dx * 4 + 2] = clamp_u8(r);
-          drow[dx * 4 + 3] = 255;
+    if (stripe_threads <= 1) {
+      render_rows(min_y, max_y);
+    } else {
+      std::vector<std::thread> workers;
+      workers.reserve(static_cast<size_t>(stripe_threads - 1));
+      const int32_t rows_per_thread = (row_count + stripe_threads - 1) / stripe_threads;
+      for (int32_t t = 0; t < stripe_threads; ++t) {
+        const int32_t ys = min_y + t * rows_per_thread;
+        if (ys > max_y) break;
+        const int32_t ye = std::min(max_y, ys + rows_per_thread - 1);
+        if (t + 1 == stripe_threads || ye == max_y) {
+          render_rows(ys, ye);
         } else {
-          const double inv_a = 1.0 - a;
-          drow[dx * 4 + 0] = clamp_u8(b * a + drow[dx * 4 + 0] * inv_a);
-          drow[dx * 4 + 1] = clamp_u8(g * a + drow[dx * 4 + 1] * inv_a);
-          drow[dx * 4 + 2] = clamp_u8(r * a + drow[dx * 4 + 2] * inv_a);
-          drow[dx * 4 + 3] = 255;
+          workers.emplace_back(render_rows, ys, ye);
         }
+      }
+      for (auto& w : workers) {
+        if (w.joinable()) w.join();
       }
     }
   }
