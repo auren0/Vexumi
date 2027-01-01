@@ -177,6 +177,20 @@ std::vector<ResolvedLayer> gather_layers_at(
   using FrameKey =
       std::tuple<std::string_view, bool, int64_t, double, int32_t, int32_t>;
   std::map<FrameKey, std::shared_ptr<const BgraFrame>> decoded;
+  std::vector<std::string> active_frame_clip_ids;
+  for (const auto& t : snapshot.tracks) {
+    if (t.kind == TrackKind::Audio || t.hidden) continue;
+    for (const auto& clip : snapshot.clips) {
+      if (clip.track_id != t.id || clip.kind == ClipKind::Audio ||
+          clip.kind == ClipKind::Text) {
+        continue;
+      }
+      if (time_us >= clip.timeline_start_us && time_us < clip.timeline_end_us()) {
+        if (!clip.id.empty()) active_frame_clip_ids.push_back(clip.id);
+      }
+    }
+  }
+
   std::vector<ResolvedLayer> layers;
   for (const auto& t : snapshot.tracks) {
     if (is_stale && is_stale()) {
@@ -240,7 +254,9 @@ std::vector<ResolvedLayer> gather_layers_at(
         const auto shared = decoded.find(key);
         if (shared != decoded.end()) {
           frame = shared->second;
-        } else if (auto dec = decoder_pool.get_video(clip.source_path, is_img, clip.id)) {
+        } else if (auto dec = decoder_pool.get_video(clip.source_path, is_img,
+                                                     clip.id,
+                                                     &active_frame_clip_ids)) {
           VideoDecodeOptions dec_opts{};
           dec_opts.max_width = max_w;
           dec_opts.max_height = max_h;

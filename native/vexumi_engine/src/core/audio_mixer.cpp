@@ -25,6 +25,15 @@ bool AudioMixer::mix_block(const TimelineSnapshot& snapshot,
     track_map[t.id] = &t;
   }
 
+  std::vector<std::string> active_block_clip_ids;
+  for (const auto& clip : snapshot.clips) {
+    if (clip.video_only) continue;
+    if (clip.kind != ClipKind::Audio && clip.kind != ClipKind::Video) continue;
+    const int64_t clip_end = clip.timeline_end_us();
+    if (clip_end <= start_us || clip.timeline_start_us >= end_us) continue;
+    if (!clip.id.empty()) active_block_clip_ids.push_back(clip.id);
+  }
+
   std::vector<float> clip_buf(static_cast<size_t>(sample_count) * kChannels);
   bool any_audio = false;
 
@@ -44,7 +53,8 @@ bool AudioMixer::mix_block(const TimelineSnapshot& snapshot,
     const int64_t clip_end = clip.timeline_end_us();
     if (clip_end <= start_us || clip.timeline_start_us >= end_us) continue;
 
-    auto dec = decoder_pool.get_audio(audio_path, clip.id);
+    auto dec =
+        decoder_pool.get_audio(audio_path, clip.id, &active_block_clip_ids);
     if (!dec) continue;
 
     const double track_vol =

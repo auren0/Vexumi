@@ -1,9 +1,15 @@
 #include "media_decoder.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+
+#if defined(_WIN32)
+#include <d3d11.h>
+#include <d3d11_4.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -13,6 +19,9 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
 #include <libavutil/hwcontext.h>
+#if defined(_WIN32)
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
@@ -22,7 +31,136 @@ extern "C" {
 #include "rational_time.hpp"
 
 namespace vexumi {
+
+struct SharedD3D11VaDevice {
+#if defined(_WIN32)
+  AVBufferRef* hw_device_ctx = nullptr;
+  ID3D11Device* d3d11_device = nullptr;
+  bool multithread_protected = false;
+
+  ~SharedD3D11VaDevice() {
+    if (hw_device_ctx) {
+      av_buffer_unref(&hw_device_ctx);
+    }
+  }
+
+  bool is_lost() const {
+    if (!d3d11_device) return true;
+    return d3d11_device->GetDeviceRemovedReason() != S_OK;
+  }
+#endif
+};
+
 namespace {
+
+#if defined(_WIN32)
+class SharedD3D11VaDeviceManager {
+ public:
+  static SharedD3D11VaDeviceManager& instance() {
+    static SharedD3D11VaDeviceManager mgr;
+    return mgr;
+  }
+
+  std::shared_ptr<SharedD3D11VaDevice> acquire() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (force_unavailable_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    if (auto existing = weak_.lock()) {
+      if (!existing->is_lost()) {
+        return existing;
+      }
+      weak_.reset();
+    }
+
+    AVBufferRef* raw_ctx = nullptr;
+    if (av_hwdevice_ctx_create(&raw_ctx, AV_HWDEVICE_TYPE_D3D11VA, nullptr,
+                               nullptr, 0) < 0 ||
+        !raw_ctx) {
+      return nullptr;
+    }
+
+    auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(raw_ctx->data);
+    auto* d3d_ctx =
+        dev_ctx ? static_cast<AVD3D11VADeviceContext*>(dev_ctx->hwctx)
+                : nullptr;
+    if (!d3d_ctx || !d3d_ctx->device ||
+        d3d_ctx->device->GetDeviceRemovedReason() != S_OK) {
+      av_buffer_unref(&raw_ctx);
+      return nullptr;
+    }
+
+    bool mt_protected = false;
+    ID3D11Multithread* mt = nullptr;
+    if (SUCCEEDED(d3d_ctx->device->QueryInterface(
+            __uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) &&
+        mt) {
+      mt->SetMultithreadProtected(TRUE);
+      mt_protected = (mt->GetMultithreadProtected() == TRUE);
+      mt->Release();
+    } else if (d3d_ctx->device_context &&
+               SUCCEEDED(d3d_ctx->device_context->QueryInterface(
+                   __uuidof(ID3D11Multithread),
+                   reinterpret_cast<void**>(&mt))) &&
+               mt) {
+      mt->SetMultithreadProtected(TRUE);
+      mt_protected = (mt->GetMultithreadProtected() == TRUE);
+      mt->Release();
+    }
+    if (!mt_protected) {
+      ID3D10Multithread* mt10 = nullptr;
+      if (SUCCEEDED(d3d_ctx->device->QueryInterface(
+              __uuidof(ID3D10Multithread),
+              reinterpret_cast<void**>(&mt10))) &&
+          mt10) {
+        mt10->SetMultithreadProtected(TRUE);
+        mt_protected = (mt10->GetMultithreadProtected() == TRUE);
+        mt10->Release();
+      }
+    }
+    if (!mt_protected) {
+      av_buffer_unref(&raw_ctx);
+      return nullptr;
+    }
+
+    auto holder = std::make_shared<SharedD3D11VaDevice>();
+    holder->hw_device_ctx = raw_ctx;
+    holder->d3d11_device = d3d_ctx->device;
+    holder->multithread_protected = true;
+    weak_ = holder;
+    return holder;
+  }
+
+  void invalidate(const std::shared_ptr<SharedD3D11VaDevice>& bad) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!bad || weak_.lock() == bad) {
+      weak_.reset();
+    }
+  }
+
+  bool has_live() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return !weak_.expired();
+  }
+
+  void set_force_unavailable(bool unavailable) {
+    force_unavailable_.store(unavailable, std::memory_order_release);
+    if (unavailable) {
+      std::lock_guard<std::mutex> lock(mu_);
+      weak_.reset();
+    }
+  }
+
+  bool is_force_unavailable() const {
+    return force_unavailable_.load(std::memory_order_acquire);
+  }
+
+ private:
+  std::mutex mu_;
+  std::weak_ptr<SharedD3D11VaDevice> weak_;
+  std::atomic<bool> force_unavailable_{false};
+};
+#endif
 
 void compute_scaled_size(int32_t src_w,
                          int32_t src_h,
@@ -149,6 +287,54 @@ VideoSourceDecoder::~VideoSourceDecoder() {
   close_internal();
 }
 
+void* VideoSourceDecoder::hw_device_ptr() const {
+#if defined(_WIN32)
+  return shared_hw_device_ ? static_cast<void*>(shared_hw_device_->d3d11_device)
+                           : nullptr;
+#else
+  return nullptr;
+#endif
+}
+
+bool VideoSourceDecoder::is_hw_multithread_protected() const {
+#if defined(_WIN32)
+  return shared_hw_device_ && shared_hw_device_->multithread_protected;
+#else
+  return false;
+#endif
+}
+
+bool VideoSourceDecoder::is_shared_hw_device_lost() const {
+#if defined(_WIN32)
+  if (!shared_hw_device_) return false;
+  return SharedD3D11VaDeviceManager::instance().is_force_unavailable() ||
+         shared_hw_device_->is_lost();
+#else
+  return false;
+#endif
+}
+
+bool VideoSourceDecoder::fallback_to_software(int64_t seek_target_us) {
+#if defined(_WIN32)
+  if (shared_hw_device_ && shared_hw_device_->is_lost()) {
+    SharedD3D11VaDeviceManager::instance().invalidate(shared_hw_device_);
+  }
+#endif
+  close_internal();
+  if (!open_internal(false)) {
+    return false;
+  }
+  AVStream* vs = fmt_ctx_->streams[video_stream_idx_];
+  const int64_t seek_ts =
+      us_to_pts(std::max<int64_t>(0, seek_target_us), vs->time_base);
+  av_seek_frame(fmt_ctx_, video_stream_idx_, seek_ts, AVSEEK_FLAG_BACKWARD);
+  avcodec_flush_buffers(codec_ctx_);
+  decoder_draining_ = false;
+  last_decoded_pts_us_ = -1;
+  last_frame_.reset();
+  return true;
+}
+
 void VideoSourceDecoder::close_internal() {
   if (sws_ctx_) {
     sws_freeContext(sws_ctx_);
@@ -166,6 +352,7 @@ void VideoSourceDecoder::close_internal() {
   if (hw_xfer_frame_) av_frame_free(&hw_xfer_frame_);
   if (codec_ctx_) avcodec_free_context(&codec_ctx_);
   if (hw_device_ctx_) av_buffer_unref(&hw_device_ctx_);
+  shared_hw_device_.reset();
   if (fmt_ctx_) avformat_close_input(&fmt_ctx_);
   opened_ = false;
   decoder_draining_ = false;
@@ -217,10 +404,19 @@ bool VideoSourceDecoder::open_internal(bool try_hw) {
 
 #if defined(_WIN32)
   if (try_hw) {
-    if (av_hwdevice_ctx_create(&hw_device_ctx_, AV_HWDEVICE_TYPE_D3D11VA,
-                               nullptr, nullptr, 0) >= 0) {
-      codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
-      codec_ctx_->get_format = get_d3d11_format;
+    auto shared = SharedD3D11VaDeviceManager::instance().acquire();
+    if (shared && shared->hw_device_ctx) {
+      AVBufferRef* ref1 = av_buffer_ref(shared->hw_device_ctx);
+      AVBufferRef* ref2 = ref1 ? av_buffer_ref(shared->hw_device_ctx) : nullptr;
+      if (ref1 && ref2) {
+        shared_hw_device_ = std::move(shared);
+        hw_device_ctx_ = ref1;
+        codec_ctx_->hw_device_ctx = ref2;
+        codec_ctx_->get_format = get_d3d11_format;
+      } else {
+        if (ref1) av_buffer_unref(&ref1);
+        if (ref2) av_buffer_unref(&ref2);
+      }
     }
   }
 #else
@@ -246,12 +442,15 @@ std::shared_ptr<BgraFrame> VideoSourceDecoder::convert_avframe_to_bgra(
     AVFrame* src_frame,
     int64_t pts_us,
     int32_t max_width,
-    int32_t max_height) {
+    int32_t max_height,
+    bool* out_hw_transfer_failed) {
+  if (out_hw_transfer_failed) *out_hw_transfer_failed = false;
   AVFrame* sw_src = src_frame;
   if (src_frame->format == AV_PIX_FMT_D3D11 ||
       src_frame->hw_frames_ctx != nullptr) {
     av_frame_unref(hw_xfer_frame_);
     if (av_hwframe_transfer_data(hw_xfer_frame_, src_frame, 0) < 0) {
+      if (out_hw_transfer_failed) *out_hw_transfer_failed = true;
       return nullptr;
     }
     sw_src = hw_xfer_frame_;
@@ -362,6 +561,11 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
         av_frame_unref(dec_frame_);
       }
     }
+    if (static_image_frame_) {
+      // Static image is fully cached in BGRA; release FFmpeg/sws contexts now.
+      close_internal();
+      opened_ = true;
+    }
     return static_image_frame_;
   }
 
@@ -469,6 +673,13 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
 
   auto run_decode_pass = [&](int64_t seek_target_us,
                              bool do_seek) -> std::shared_ptr<const BgraFrame> {
+    if (hw_device_ctx_ && is_shared_hw_device_lost()) {
+      if (!fallback_to_software(seek_target_us)) {
+        return nullptr;
+      }
+      vs = fmt_ctx_->streams[video_stream_idx_];
+      do_seek = false;
+    }
     if (do_seek) {
       if (last_frame_) fallback_frame_ = last_frame_;
       int64_t seek_ts =
@@ -506,9 +717,19 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
 
         if (frame_us >= target_us - half_frame_us) {
           av_frame_unref(best_raw_frame_);
+          bool hw_xfer_failed = false;
           auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us, max_width,
-                                              max_height);
+                                              max_height, &hw_xfer_failed);
           av_frame_unref(dec_frame_);
+          if (hw_xfer_failed && hw_device_ctx_) {
+            if (fallback_to_software(seek_target_us)) {
+              vs = fmt_ctx_->streams[video_stream_idx_];
+              reached_eof = false;
+              decoded_in_pass = 0;
+              continue;
+            }
+            break;
+          }
           if (bgra) {
             converted_frame = bgra;
             last_frame_ = bgra;
@@ -543,9 +764,19 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
                    half_frame_us);
           if (far_after_keyframe || time_slice_done) {
             av_frame_unref(best_raw_frame_);
+            bool hw_xfer_failed = false;
             auto bgra = convert_avframe_to_bgra(dec_frame_, frame_us, max_width,
-                                                max_height);
+                                                max_height, &hw_xfer_failed);
             av_frame_unref(dec_frame_);
+            if (hw_xfer_failed && hw_device_ctx_) {
+              if (fallback_to_software(seek_target_us)) {
+                vs = fmt_ctx_->streams[video_stream_idx_];
+                reached_eof = false;
+                decoded_in_pass = 0;
+                continue;
+              }
+              break;
+            }
             if (bgra) {
               converted_frame = bgra;
               last_frame_ = bgra;
@@ -570,6 +801,16 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
         decoder_draining_ = true;
         break;
       }
+      if (recv != AVERROR(EAGAIN) && hw_device_ctx_) {
+        av_frame_unref(best_raw_frame_);
+        if (fallback_to_software(seek_target_us)) {
+          vs = fmt_ctx_->streams[video_stream_idx_];
+          reached_eof = false;
+          decoded_in_pass = 0;
+          continue;
+        }
+        break;
+      }
       if (reached_eof) {
         break;
       }
@@ -587,16 +828,10 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
           // Fallback seamlessly to software decoder if HW decode errors mid-stream
           av_packet_unref(pkt_);
           av_frame_unref(best_raw_frame_);
-          close_internal();
-          if (open_internal(false)) {
+          if (fallback_to_software(seek_target_us)) {
             vs = fmt_ctx_->streams[video_stream_idx_];
-            int64_t seek_ts =
-                us_to_pts(std::max<int64_t>(0, seek_target_us), vs->time_base);
-            av_seek_frame(fmt_ctx_, video_stream_idx_, seek_ts,
-                          AVSEEK_FLAG_BACKWARD);
-            avcodec_flush_buffers(codec_ctx_);
-            decoder_draining_ = false;
-            last_decoded_pts_us_ = -1;
+            reached_eof = false;
+            decoded_in_pass = 0;
             continue;
           }
           break;
@@ -607,8 +842,17 @@ std::shared_ptr<const BgraFrame> VideoSourceDecoder::decode_frame_with_options(
 
     if (!converted_frame && !aborted && best_raw_frame_->width > 0 &&
         best_raw_frame_->height > 0) {
+      bool hw_xfer_failed = false;
       auto bgra = convert_avframe_to_bgra(best_raw_frame_, best_raw_pts_us,
-                                          max_width, max_height);
+                                          max_width, max_height,
+                                          &hw_xfer_failed);
+      if (hw_xfer_failed && hw_device_ctx_) {
+        av_frame_unref(best_raw_frame_);
+        if (fallback_to_software(seek_target_us)) {
+          vs = fmt_ctx_->streams[video_stream_idx_];
+          return nullptr;
+        }
+      }
       if (bgra) {
         converted_frame = bgra;
         last_frame_ = bgra;
@@ -876,42 +1120,248 @@ bool AudioSourceDecoder::read_stereo_f32(int64_t start_us,
 
 // ======================= MediaDecoderPool =======================
 
+namespace {
+
+bool clip_in_list(const std::vector<std::string>* list,
+                  const std::string& id) {
+  if (!list || id.empty()) return false;
+  return std::find(list->begin(), list->end(), id) != list->end();
+}
+
+}  // namespace
+
+void MediaDecoderPool::set_limits(size_t max_video_decoders,
+                                  size_t max_audio_decoders,
+                                  std::chrono::milliseconds idle_timeout) {
+  {
+    std::lock_guard<std::mutex> lock(video_mu_);
+    max_video_decoders_ = std::max<size_t>(1, max_video_decoders);
+    idle_timeout_ = idle_timeout;
+    evict_video_locked(std::chrono::steady_clock::now(), "", nullptr, false);
+  }
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    max_audio_decoders_ = std::max<size_t>(1, max_audio_decoders);
+    idle_timeout_ = idle_timeout;
+    evict_audio_locked(std::chrono::steady_clock::now(), "", nullptr, false);
+  }
+}
+
+void MediaDecoderPool::evict_video_locked(
+    std::chrono::steady_clock::time_point now,
+    const std::string& protected_clip_id,
+    const std::vector<std::string>* active_frame_clip_ids,
+    bool keep_most_recent) {
+  uint64_t most_recent_seq = 0;
+  if (keep_most_recent) {
+    for (const auto& kv : video_slots_) {
+      for (const auto& s : kv.second) {
+        if (!s.clip_id.empty() && s.last_used > most_recent_seq) {
+          most_recent_seq = s.last_used;
+        }
+      }
+    }
+  }
+
+  auto is_protected = [&](const VideoSlot& s) {
+    if (s.decoder && s.decoder.use_count() > 1) return true;
+    if (!protected_clip_id.empty() && s.clip_id == protected_clip_id) {
+      return true;
+    }
+    if (clip_in_list(active_frame_clip_ids, s.clip_id)) return true;
+    return false;
+  };
+
+  // 1. Evict idle decoders past idle_timeout_.
+  if (idle_timeout_.count() > 0) {
+    for (auto it = video_slots_.begin(); it != video_slots_.end();) {
+      auto& vec = it->second;
+      vec.erase(
+          std::remove_if(vec.begin(), vec.end(),
+                         [&](const VideoSlot& s) {
+                           if (is_protected(s)) return false;
+                           if (keep_most_recent && most_recent_seq > 0 &&
+                               s.last_used == most_recent_seq) {
+                             return false;
+                           }
+                           return (now - s.last_used_time) >= idle_timeout_;
+                         }),
+          vec.end());
+      if (vec.empty()) {
+        it = video_slots_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  // 2. Enforce global count limit via strict LRU.
+  size_t total = 0;
+  for (const auto& kv : video_slots_) total += kv.second.size();
+  while (total > max_video_decoders_) {
+    auto best_map_it = video_slots_.end();
+    size_t best_idx = 0;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (auto it = video_slots_.begin(); it != video_slots_.end(); ++it) {
+      for (size_t i = 0; i < it->second.size(); ++i) {
+        const auto& s = it->second[i];
+        if (is_protected(s)) continue;
+        if (s.last_used < oldest_seq) {
+          oldest_seq = s.last_used;
+          best_map_it = it;
+          best_idx = i;
+        }
+      }
+    }
+    if (best_map_it == video_slots_.end()) break;
+    best_map_it->second.erase(best_map_it->second.begin() +
+                              static_cast<ptrdiff_t>(best_idx));
+    if (best_map_it->second.empty()) {
+      video_slots_.erase(best_map_it);
+    }
+    --total;
+  }
+}
+
+void MediaDecoderPool::evict_audio_locked(
+    std::chrono::steady_clock::time_point now,
+    const std::string& protected_clip_id,
+    const std::vector<std::string>* active_block_clip_ids,
+    bool keep_most_recent) {
+  uint64_t most_recent_seq = 0;
+  if (keep_most_recent) {
+    for (const auto& kv : audio_slots_) {
+      for (const auto& s : kv.second) {
+        if (!s.clip_id.empty() && s.last_used > most_recent_seq) {
+          most_recent_seq = s.last_used;
+        }
+      }
+    }
+  }
+
+  auto is_protected = [&](const AudioSlot& s) {
+    if (s.decoder && s.decoder.use_count() > 1) return true;
+    if (!protected_clip_id.empty() && s.clip_id == protected_clip_id) {
+      return true;
+    }
+    if (clip_in_list(active_block_clip_ids, s.clip_id)) return true;
+    return false;
+  };
+
+  if (idle_timeout_.count() > 0) {
+    for (auto it = audio_slots_.begin(); it != audio_slots_.end();) {
+      auto& vec = it->second;
+      vec.erase(
+          std::remove_if(vec.begin(), vec.end(),
+                         [&](const AudioSlot& s) {
+                           if (is_protected(s)) return false;
+                           if (keep_most_recent && most_recent_seq > 0 &&
+                               s.last_used == most_recent_seq) {
+                             return false;
+                           }
+                           return (now - s.last_used_time) >= idle_timeout_;
+                         }),
+          vec.end());
+      if (vec.empty()) {
+        it = audio_slots_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  size_t total = 0;
+  for (const auto& kv : audio_slots_) total += kv.second.size();
+  while (total > max_audio_decoders_) {
+    auto best_map_it = audio_slots_.end();
+    size_t best_idx = 0;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (auto it = audio_slots_.begin(); it != audio_slots_.end(); ++it) {
+      for (size_t i = 0; i < it->second.size(); ++i) {
+        const auto& s = it->second[i];
+        if (is_protected(s)) continue;
+        if (s.last_used < oldest_seq) {
+          oldest_seq = s.last_used;
+          best_map_it = it;
+          best_idx = i;
+        }
+      }
+    }
+    if (best_map_it == audio_slots_.end()) break;
+    best_map_it->second.erase(best_map_it->second.begin() +
+                              static_cast<ptrdiff_t>(best_idx));
+    if (best_map_it->second.empty()) {
+      audio_slots_.erase(best_map_it);
+    }
+    --total;
+  }
+}
+
 std::shared_ptr<VideoSourceDecoder> MediaDecoderPool::get_video(
     const std::string& path,
     bool is_image,
-    const std::string& clip_id) {
+    const std::string& clip_id,
+    const std::vector<std::string>* active_frame_clip_ids) {
   if (path.empty()) return nullptr;
+  const auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(video_mu_);
-    auto& slots = video_slots_[path];
-    if (clip_id.empty()) {
-      if (!slots.empty()) {
-        slots.front().last_used = ++use_counter_;
-        return slots.front().decoder;
-      }
-    } else {
-      for (auto& s : slots) {
-        if (s.clip_id == clip_id) {
-          s.last_used = ++use_counter_;
-          return s.decoder;
+    auto it = video_slots_.find(path);
+    if (it != video_slots_.end()) {
+      auto& slots = it->second;
+      if (clip_id.empty()) {
+        if (!slots.empty()) {
+          slots.front().last_used = ++use_counter_;
+          slots.front().last_used_time = now;
+          return slots.front().decoder;
         }
-      }
-      for (auto& s : slots) {
-        if (s.clip_id.empty()) {
-          s.clip_id = clip_id;
-          s.last_used = ++use_counter_;
-          return s.decoder;
+      } else {
+        for (auto& s : slots) {
+          if (s.clip_id == clip_id) {
+            s.last_used = ++use_counter_;
+            s.last_used_time = now;
+            return s.decoder;
+          }
         }
-      }
-      if (slots.size() >= kMaxDecodersPerPath) {
-        auto oldest = std::min_element(
-            slots.begin(), slots.end(),
-            [](const VideoSlot& a, const VideoSlot& b) {
-              return a.last_used < b.last_used;
-            });
-        oldest->clip_id = clip_id;
-        oldest->last_used = ++use_counter_;
-        return oldest->decoder;
+        for (auto& s : slots) {
+          if (s.clip_id.empty()) {
+            s.clip_id = clip_id;
+            s.last_used = ++use_counter_;
+            s.last_used_time = now;
+            return s.decoder;
+          }
+        }
+        // Reuse an idle slot of the same file for non-overlapping sequential
+        // clips so 200 sequential cuts of one file keep a single decoder warm
+        // instead of allocating kMaxDecodersPerPath duplicate decoders.
+        if (active_frame_clip_ids != nullptr && !slots.empty()) {
+          VideoSlot* reusable = nullptr;
+          for (auto& s : slots) {
+            if (s.decoder && s.decoder.use_count() == 1 &&
+                !clip_in_list(active_frame_clip_ids, s.clip_id)) {
+              if (!reusable || s.last_used < reusable->last_used) {
+                reusable = &s;
+              }
+            }
+          }
+          if (reusable) {
+            reusable->clip_id = clip_id;
+            reusable->last_used = ++use_counter_;
+            reusable->last_used_time = now;
+            return reusable->decoder;
+          }
+        }
+        if (slots.size() >= kMaxDecodersPerPath) {
+          auto oldest = std::min_element(
+              slots.begin(), slots.end(),
+              [](const VideoSlot& a, const VideoSlot& b) {
+                return a.last_used < b.last_used;
+              });
+          oldest->clip_id = clip_id;
+          oldest->last_used = ++use_counter_;
+          oldest->last_used_time = now;
+          return oldest->decoder;
+        }
       }
     }
   }
@@ -926,6 +1376,7 @@ std::shared_ptr<VideoSourceDecoder> MediaDecoderPool::get_video(
     for (auto& s : slots) {
       if (s.clip_id == clip_id) {
         s.last_used = ++use_counter_;
+        s.last_used_time = now;
         return s.decoder;
       }
     }
@@ -933,49 +1384,77 @@ std::shared_ptr<VideoSourceDecoder> MediaDecoderPool::get_video(
       if (s.clip_id.empty()) {
         s.clip_id = clip_id;
         s.last_used = ++use_counter_;
+        s.last_used_time = now;
         return s.decoder;
       }
     }
   }
-  slots.push_back(VideoSlot{clip_id, dec, ++use_counter_});
+  slots.push_back(VideoSlot{clip_id, dec, ++use_counter_, now});
+  evict_video_locked(now, clip_id, active_frame_clip_ids, false);
   return dec;
 }
 
 std::shared_ptr<AudioSourceDecoder> MediaDecoderPool::get_audio(
     const std::string& path,
-    const std::string& clip_id) {
+    const std::string& clip_id,
+    const std::vector<std::string>* active_block_clip_ids) {
   if (path.empty()) return nullptr;
+  const auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(audio_mu_);
-    auto& slots = audio_slots_[path];
-    if (clip_id.empty()) {
-      if (!slots.empty()) {
-        slots.front().last_used = ++use_counter_;
-        return slots.front().decoder;
-      }
-    } else {
-      for (auto& s : slots) {
-        if (s.clip_id == clip_id) {
-          s.last_used = ++use_counter_;
-          return s.decoder;
+    auto it = audio_slots_.find(path);
+    if (it != audio_slots_.end()) {
+      auto& slots = it->second;
+      if (clip_id.empty()) {
+        if (!slots.empty()) {
+          slots.front().last_used = ++use_counter_;
+          slots.front().last_used_time = now;
+          return slots.front().decoder;
         }
-      }
-      for (auto& s : slots) {
-        if (s.clip_id.empty()) {
-          s.clip_id = clip_id;
-          s.last_used = ++use_counter_;
-          return s.decoder;
+      } else {
+        for (auto& s : slots) {
+          if (s.clip_id == clip_id) {
+            s.last_used = ++use_counter_;
+            s.last_used_time = now;
+            return s.decoder;
+          }
         }
-      }
-      if (slots.size() >= kMaxDecodersPerPath) {
-        auto oldest = std::min_element(
-            slots.begin(), slots.end(),
-            [](const AudioSlot& a, const AudioSlot& b) {
-              return a.last_used < b.last_used;
-            });
-        oldest->clip_id = clip_id;
-        oldest->last_used = ++use_counter_;
-        return oldest->decoder;
+        for (auto& s : slots) {
+          if (s.clip_id.empty()) {
+            s.clip_id = clip_id;
+            s.last_used = ++use_counter_;
+            s.last_used_time = now;
+            return s.decoder;
+          }
+        }
+        if (active_block_clip_ids != nullptr && !slots.empty()) {
+          AudioSlot* reusable = nullptr;
+          for (auto& s : slots) {
+            if (s.decoder && s.decoder.use_count() == 1 &&
+                !clip_in_list(active_block_clip_ids, s.clip_id)) {
+              if (!reusable || s.last_used < reusable->last_used) {
+                reusable = &s;
+              }
+            }
+          }
+          if (reusable) {
+            reusable->clip_id = clip_id;
+            reusable->last_used = ++use_counter_;
+            reusable->last_used_time = now;
+            return reusable->decoder;
+          }
+        }
+        if (slots.size() >= kMaxDecodersPerPath) {
+          auto oldest = std::min_element(
+              slots.begin(), slots.end(),
+              [](const AudioSlot& a, const AudioSlot& b) {
+                return a.last_used < b.last_used;
+              });
+          oldest->clip_id = clip_id;
+          oldest->last_used = ++use_counter_;
+          oldest->last_used_time = now;
+          return oldest->decoder;
+        }
       }
     }
   }
@@ -989,6 +1468,7 @@ std::shared_ptr<AudioSourceDecoder> MediaDecoderPool::get_audio(
     for (auto& s : slots) {
       if (s.clip_id == clip_id) {
         s.last_used = ++use_counter_;
+        s.last_used_time = now;
         return s.decoder;
       }
     }
@@ -996,11 +1476,13 @@ std::shared_ptr<AudioSourceDecoder> MediaDecoderPool::get_audio(
       if (s.clip_id.empty()) {
         s.clip_id = clip_id;
         s.last_used = ++use_counter_;
+        s.last_used_time = now;
         return s.decoder;
       }
     }
   }
-  slots.push_back(AudioSlot{clip_id, dec, ++use_counter_});
+  slots.push_back(AudioSlot{clip_id, dec, ++use_counter_, now});
+  evict_audio_locked(now, clip_id, active_block_clip_ids, false);
   return dec;
 }
 
@@ -1011,6 +1493,7 @@ void MediaDecoderPool::sync_active_clips(
     return std::find(active_clip_ids.begin(), active_clip_ids.end(), id) !=
            active_clip_ids.end();
   };
+  const auto now = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lock(video_mu_);
     for (auto& kv : video_slots_) {
@@ -1020,6 +1503,7 @@ void MediaDecoderPool::sync_active_clips(
         }
       }
     }
+    evict_video_locked(now, "", nullptr, true);
   }
   {
     std::lock_guard<std::mutex> lock(audio_mu_);
@@ -1030,7 +1514,97 @@ void MediaDecoderPool::sync_active_clips(
         }
       }
     }
+    evict_audio_locked(now, "", nullptr, true);
   }
+}
+
+void MediaDecoderPool::sync_active_media(
+    const std::vector<std::string>& active_clip_ids,
+    const std::unordered_set<std::string>& active_paths) {
+  auto is_active = [&](const std::string& id) {
+    if (id.empty()) return false;
+    return std::find(active_clip_ids.begin(), active_clip_ids.end(), id) !=
+           active_clip_ids.end();
+  };
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(video_mu_);
+    for (auto it = video_slots_.begin(); it != video_slots_.end();) {
+      const bool path_active = active_paths.find(it->first) != active_paths.end();
+      if (!path_active) {
+        auto& vec = it->second;
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [](const VideoSlot& s) {
+                                   return !s.decoder ||
+                                          s.decoder.use_count() == 1;
+                                 }),
+                  vec.end());
+        if (vec.empty()) {
+          it = video_slots_.erase(it);
+          continue;
+        }
+      }
+      for (auto& s : it->second) {
+        if (!s.clip_id.empty() && !is_active(s.clip_id)) {
+          s.clip_id.clear();
+        }
+      }
+      ++it;
+    }
+    evict_video_locked(now, "", nullptr, true);
+  }
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    for (auto it = audio_slots_.begin(); it != audio_slots_.end();) {
+      const bool path_active = active_paths.find(it->first) != active_paths.end();
+      if (!path_active) {
+        auto& vec = it->second;
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [](const AudioSlot& s) {
+                                   return !s.decoder ||
+                                          s.decoder.use_count() == 1;
+                                 }),
+                  vec.end());
+        if (vec.empty()) {
+          it = audio_slots_.erase(it);
+          continue;
+        }
+      }
+      for (auto& s : it->second) {
+        if (!s.clip_id.empty() && !is_active(s.clip_id)) {
+          s.clip_id.clear();
+        }
+      }
+      ++it;
+    }
+    evict_audio_locked(now, "", nullptr, true);
+  }
+}
+
+void MediaDecoderPool::evict_idle(std::chrono::steady_clock::time_point now,
+                                  bool keep_most_recent) {
+  {
+    std::lock_guard<std::mutex> lock(video_mu_);
+    evict_video_locked(now, "", nullptr, keep_most_recent);
+  }
+  {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    evict_audio_locked(now, "", nullptr, keep_most_recent);
+  }
+}
+
+size_t MediaDecoderPool::video_decoder_count() {
+  std::lock_guard<std::mutex> lock(video_mu_);
+  size_t total = 0;
+  for (const auto& kv : video_slots_) total += kv.second.size();
+  return total;
+}
+
+size_t MediaDecoderPool::audio_decoder_count() {
+  std::lock_guard<std::mutex> lock(audio_mu_);
+  size_t total = 0;
+  for (const auto& kv : audio_slots_) total += kv.second.size();
+  return total;
 }
 
 bool MediaDecoderPool::any_hw_active() {
@@ -1052,6 +1626,28 @@ void MediaDecoderPool::clear() {
     std::lock_guard<std::mutex> lock(audio_mu_);
     audio_slots_.clear();
   }
+}
+
+bool MediaDecoderPool::has_live_shared_hw_device() {
+#if defined(_WIN32)
+  return SharedD3D11VaDeviceManager::instance().has_live();
+#else
+  return false;
+#endif
+}
+
+void MediaDecoderPool::invalidate_shared_hw_device_for_test() {
+#if defined(_WIN32)
+  SharedD3D11VaDeviceManager::instance().invalidate(nullptr);
+#endif
+}
+
+void MediaDecoderPool::set_hw_device_unavailable_for_test(bool unavailable) {
+#if defined(_WIN32)
+  SharedD3D11VaDeviceManager::instance().set_force_unavailable(unavailable);
+#else
+  (void)unavailable;
+#endif
 }
 
 }  // namespace vexumi

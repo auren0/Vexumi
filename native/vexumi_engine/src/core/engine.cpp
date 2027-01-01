@@ -405,6 +405,7 @@ struct VexEngine {
       high_res_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
     }
 #endif
+    auto last_idle_evict = std::chrono::steady_clock::now();
 
     while (!stop_requested.load()) {
       if (is_playing.load()) {
@@ -692,13 +693,21 @@ struct VexEngine {
       }
 
       std::unique_lock<std::mutex> lock(cv_mu);
-      cv.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+      const bool woke = cv.wait_for(lock, std::chrono::milliseconds(100), [this]() {
         if (stop_requested.load() || is_playing.load() || dirty_frame.load()) {
           return true;
         }
         std::lock_guard<std::mutex> sl(seek_mu);
         return seek_coalescer.has_pending_work();
       });
+      lock.unlock();
+      if (!woke && !stop_requested.load() && !is_playing.load()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_idle_evict >= std::chrono::seconds(2)) {
+          last_idle_evict = now;
+          decoder_pool.evict_idle(now, /*keep_most_recent=*/true);
+        }
+      }
     }
 
 #if defined(_WIN32)
@@ -816,13 +825,20 @@ extern "C" VEXUMI_API bool vex_engine_sync_timeline_json(
     return false;
   }
   std::vector<std::string> active_clip_ids;
+  std::unordered_set<std::string> active_paths;
   active_clip_ids.reserve(parsed->clips.size());
   for (const auto& c : parsed->clips) {
     if (!c.id.empty()) {
       active_clip_ids.push_back(c.id);
     }
+    if (!c.source_path.empty()) {
+      active_paths.insert(c.source_path);
+    }
+    if (!c.audio_source_path.empty()) {
+      active_paths.insert(c.audio_source_path);
+    }
   }
-  engine->decoder_pool.sync_active_clips(active_clip_ids);
+  engine->decoder_pool.sync_active_media(active_clip_ids, active_paths);
 
   const int32_t new_fn = std::max(1, parsed->fps_num);
   const int32_t new_fd = std::max(1, parsed->fps_den);
