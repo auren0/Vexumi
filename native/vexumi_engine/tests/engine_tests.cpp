@@ -2192,6 +2192,169 @@ int main() {
       std::cout << "Stage 9.6.9.1 CPU fallback & small-project parity test: PASS\n";
     }
   }
+
+  // Stage 9.6.9.3: Shared D3D11VA device, device-loss SW fallback, decoder LRU,
+  // TextRenderer byte-limited LRU, and vex_engine_release_project_resources.
+  {
+    // 1. Shared D3D11VA device across multiple overlapping decoders + release on clear
+    {
+      vexumi::MediaDecoderPool::set_hw_device_unavailable_for_test(false);
+      vexumi::MediaDecoderPool hw_pool(true);
+      const std::vector<std::string> overlap = {"c_ov1", "c_ov2"};
+      auto d1 = hw_pool.get_video(src_mp4, false, "c_ov1", &overlap);
+      auto d2 = hw_pool.get_video(src_mp4, false, "c_ov2", &overlap);
+      CHECK(d1 && d2 && d1.get() != d2.get(),
+            "overlapping clips allocate distinct decoder instances");
+      if (d1->hw_active() && d2->hw_active()) {
+        CHECK(d1->hw_device_ptr() != nullptr &&
+                  d1->hw_device_ptr() == d2->hw_device_ptr(),
+              "all HW decoders share one process-wide ID3D11Device");
+        CHECK(d1->is_hw_multithread_protected(),
+              "shared D3D11VA device has multithread protection enabled");
+        CHECK(vexumi::MediaDecoderPool::has_live_shared_hw_device(),
+              "shared D3D11VA device is live while decoders exist");
+      }
+      // Sequential non-overlapping clip reuses existing idle slot instead of growing pool
+      d1.reset();
+      d2.reset();
+      const size_t before_seq = hw_pool.video_decoder_count();
+      const std::vector<std::string> seq3 = {"c_seq3"};
+      auto d3 = hw_pool.get_video(src_mp4, false, "c_seq3", &seq3);
+      CHECK(d3 != nullptr, "sequential clip acquires decoder");
+      CHECK(hw_pool.video_decoder_count() == before_seq,
+            "sequential non-overlapping clip reuses existing slot");
+      d3.reset();
+
+      hw_pool.clear();
+      CHECK(hw_pool.video_decoder_count() == 0, "pool clear drops all video decoders");
+      CHECK(!vexumi::MediaDecoderPool::has_live_shared_hw_device(),
+            "shared D3D11VA device is released once last decoder closes");
+    }
+
+    // 2. Fallback to software decode when shared D3D11VA device is unavailable or lost mid-stream
+    {
+      auto is_all_black = [](const vexumi::BgraFrame& frame) {
+        const size_t n = frame.pixels.size();
+        for (size_t i = 0; i + 3 < n; i += 4) {
+          if (frame.pixels[i] > 4 || frame.pixels[i + 1] > 4 ||
+              frame.pixels[i + 2] > 4) {
+            return false;
+          }
+        }
+        return true;
+      };
+      vexumi::MediaDecoderPool::set_hw_device_unavailable_for_test(true);
+      {
+        vexumi::VideoSourceDecoder sw_fb(src_mp4, false, true);
+        CHECK(sw_fb.is_open() && !sw_fb.hw_active(),
+              "decoder falls back to SW when shared D3D11VA device unavailable");
+        auto f = sw_fb.decode_frame_at(100000, nullptr);
+        CHECK(f && !f->pixels.empty() && !is_all_black(*f),
+              "SW fallback decodes non-black frame");
+      }
+      vexumi::MediaDecoderPool::set_hw_device_unavailable_for_test(false);
+
+      // Mid-stream device loss simulation
+      {
+        vexumi::VideoSourceDecoder mid_dec(src_mp4, false, true);
+        CHECK(mid_dec.is_open(), "mid-stream loss test decoder opens");
+        auto f0 = mid_dec.decode_frame_at(0, nullptr);
+        CHECK(f0 && !is_all_black(*f0), "initial HW frame is non-black");
+        vexumi::MediaDecoderPool::set_hw_device_unavailable_for_test(true);
+        auto f1 = mid_dec.decode_frame_at(300000, nullptr);
+        CHECK(f1 && !is_all_black(*f1),
+              "mid-stream device loss falls back to SW without black frame");
+        CHECK(!mid_dec.hw_active(),
+              "decoder switched to software mode after simulated device loss");
+      }
+      vexumi::MediaDecoderPool::set_hw_device_unavailable_for_test(false);
+    }
+
+    // 3. LRU count limit and idle-time eviction
+    {
+      vexumi::MediaDecoderPool lru_pool(false, /*max_video=*/2, /*max_audio=*/2,
+                                        std::chrono::milliseconds(40));
+      const std::vector<std::string> ov3 = {"lru_1", "lru_2", "lru_3"};
+      auto a = lru_pool.get_video(src_mp4, false, "lru_1", &ov3);
+      auto b = lru_pool.get_video(src_mp4, false, "lru_2", &ov3);
+      CHECK(a && b, "open first two LRU decoders");
+      a.reset();
+      b.reset();
+      auto c = lru_pool.get_video(src_mp4, false, "lru_3", nullptr);
+      CHECK(c != nullptr, "open third decoder");
+      c.reset();
+      CHECK(lru_pool.video_decoder_count() <= 2,
+            "LRU pool enforces max_video_decoders count limit");
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      lru_pool.evict_idle(std::chrono::steady_clock::now(),
+                          /*keep_most_recent=*/true);
+      CHECK(lru_pool.video_decoder_count() == 1,
+            "idle eviction with keep_most_recent preserves hot active decoder");
+      lru_pool.evict_idle(std::chrono::steady_clock::now(),
+                          /*keep_most_recent=*/false);
+      CHECK(lru_pool.video_decoder_count() == 0,
+            "idle eviction frees all expired decoders");
+    }
+
+    // 4. TextRenderer byte-limited LRU
+    {
+      vexumi::TextRenderer tr(16ULL * 1024 * 1024);  // 16 MiB
+      vexumi::ClipTextData td{};
+      td.content = "LRU FadeIn Text";
+      td.font_family = "Segoe UI";
+      td.font_size = 54.0;
+      td.animation = "fadeIn";
+      for (int step = 0; step <= 16; ++step) {
+        auto frame = tr.render(td, 1920, 1080, static_cast<int64_t>(step) * 17000);
+        CHECK(frame != nullptr, "TextRenderer renders fadeIn step");
+      }
+      CHECK(tr.current_bytes() <= 16ULL * 1024 * 1024,
+            "TextRenderer stays within byte budget");
+      CHECK(tr.entry_count() <= 2,
+            "TextRenderer evicts older 1080p frames under 16 MiB budget");
+      auto h1 = tr.render(td, 1920, 1080, 300000);
+      auto h2 = tr.render(td, 1920, 1080, 350000);
+      CHECK(h1 && h2 && h1.get() == h2.get(),
+            "TextRenderer reuses cached settled frame across frames");
+      tr.clear_cache();
+      CHECK(tr.current_bytes() == 0 && tr.entry_count() == 0,
+            "TextRenderer clear_cache resets bytes and entries");
+    }
+
+    // 5. vex_engine_release_project_resources releases state and allows clean reopen
+    {
+      VexEngine* rel_eng = vex_engine_create(320, 180, 128);
+      CHECK(rel_eng != nullptr, "create engine for release test");
+      CHECK(vex_engine_sync_timeline_json(rel_eng, tl.dump().c_str()),
+            "sync timeline before release");
+      std::vector<uint8_t> px1(320 * 180 * 4);
+      CHECK(vex_engine_render_frame_bgra(rel_eng, 200000, 320, 180, px1.data()),
+            "render frame before release");
+
+      vex_engine_release_project_resources(rel_eng);
+      VexPlaybackState st{};
+      vex_engine_get_playback_state(rel_eng, &st);
+      CHECK(st.timeline_duration_us == 0 && st.position_us == 0 &&
+                st.is_playing == 0 && st.hw_decode_active == 0 &&
+                st.preview_width == 64 && st.preview_height == 64,
+            "release_project_resources resets timeline, state, and preview size");
+      CHECK(!vexumi::MediaDecoderPool::has_live_shared_hw_device(),
+            "release_project_resources frees shared D3D11VA device");
+
+      // Reopen a project on the same engine instance
+      vex_engine_set_preview_size(rel_eng, 320, 180);
+      CHECK(vex_engine_sync_timeline_json(rel_eng, tl.dump().c_str()),
+            "resync timeline after release");
+      std::vector<uint8_t> px2(320 * 180 * 4);
+      CHECK(vex_engine_render_frame_bgra(rel_eng, 200000, 320, 180, px2.data()),
+            "render frame cleanly after reopen");
+      CHECK(px1 == px2, "reopened project renders identical frame");
+      vex_engine_destroy(rel_eng);
+    }
+
+    std::cout << "Stage 9.6.9.3 shared D3D11VA, LRU, TextRenderer & release tests: PASS\n";
+  }
 #endif
 
   std::remove(src_mp4.c_str());
