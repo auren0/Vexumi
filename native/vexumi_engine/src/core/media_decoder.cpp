@@ -402,8 +402,12 @@ bool VideoSourceDecoder::open_internal(bool try_hw) {
   codec_ctx_ = avcodec_alloc_context3(dec);
   if (!codec_ctx_) return false;
   if (avcodec_parameters_to_context(codec_ctx_, vs->codecpar) < 0) return false;
+  // For D3D11VA hardware decode, cap FFmpeg frame-threading to 4 threads
+  // instead of auto (16 on 16-thread CPUs): avoids allocating ~12 extra 4K
+  // NV12 surface arrays (~500 MB RAM) while still overlapping NVDEC decode
+  // with CPU transfer + sws_scale to sustain 4K60 0-drop playback.
   codec_ctx_->thread_count =
-      (is_image_ || try_hw) ? 1 : (max_sw_threads_ > 0 ? max_sw_threads_ : 0);
+      is_image_ ? 1 : (try_hw ? 4 : (max_sw_threads_ > 0 ? max_sw_threads_ : 0));
 
 #if defined(_WIN32)
   if (try_hw) {
