@@ -35,6 +35,7 @@ extern "C" {
 #include "timeline_model.hpp"
 
 #if defined(_WIN32)
+#include <malloc.h>
 #include "platform/windows/gpu_compositor_d3d11.hpp"
 #endif
 
@@ -418,7 +419,6 @@ ExportAttemptResult run_export_attempt(
 
   AVPacket* pkt = av_packet_alloc();
   vexumi::MediaDecoderPool export_pool(false);  // Multithreaded SW decode
-  vexumi::FrameCache export_cache(192ULL * 1024 * 1024);
   vexumi::TextRenderer export_text;
   vexumi::CompositorCpu cpu_compositor;
   vexumi::AudioMixer audio_mixer;
@@ -691,7 +691,7 @@ ExportAttemptResult run_export_attempt(
         const int64_t frame_t_us =
             vexumi::frame_index_to_us(fi, job->fps_num, job->fps_den);
         auto layers = vexumi::gather_layers_at(
-            job->snapshot, frame_t_us, out_w, out_h, export_pool, &export_cache,
+            job->snapshot, frame_t_us, out_w, out_h, export_pool, nullptr,
             export_text);
 
         bool device_lost = false;
@@ -751,7 +751,7 @@ ExportAttemptResult run_export_attempt(
       const int64_t frame_t_us =
           vexumi::frame_index_to_us(fi, job->fps_num, job->fps_den);
       if (!cpu_compositor.render_frame(job->snapshot, frame_t_us, out_w, out_h,
-                                       export_pool, &export_cache, export_text,
+                                       export_pool, nullptr, export_text,
                                        bgra_buf)) {
         set_error(job, "Compositor render failure during export");
         attempt_result = ExportAttemptResult::Failed;
@@ -801,6 +801,9 @@ ExportAttemptResult run_export_attempt(
   if (attempt_result != ExportAttemptResult::Succeeded) {
     std::remove(job->output_path.c_str());
   }
+#if defined(_WIN32)
+  _heapmin();
+#endif
   return attempt_result;
 }
 
@@ -857,9 +860,14 @@ void run_export_job(VexExportJob* job) {
 }  // namespace
 
 extern "C" VEXUMI_API VexExportJob* vex_export_start(
-    VexEngine* /*engine*/,
+    VexEngine* engine,
     const char* export_spec_json) {
   if (!export_spec_json) return nullptr;
+  if (engine) {
+    // Pause editor preview and release transient editor caches/decoders during
+    // export so peak RAM stays low without flickering the frozen preview frame.
+    vex_engine_trim_for_export(engine);
+  }
   auto* job = new VexExportJob();
   try {
     auto j = nlohmann::json::parse(export_spec_json);

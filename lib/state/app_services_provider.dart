@@ -17,7 +17,7 @@ final engineControllerProvider = Provider<EngineController>((ref) {
   final controller = EngineController(
     initialWidth: 1280,
     initialHeight: 720,
-    cacheBudgetMb: 256,
+    cacheBudgetMb: 128,
   );
   ref.onDispose(controller.dispose);
   return controller;

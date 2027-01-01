@@ -81,6 +81,38 @@ D2D1_COLOR_F argb_to_d2d(uint32_t argb, float alpha_mul = 1.0f) {
 void TextRenderer::clear_cache() {
   std::lock_guard<std::mutex> lock(mu_);
   cache_.clear();
+  lru_.clear();
+  current_bytes_ = 0;
+}
+
+void TextRenderer::set_budget_bytes(size_t max_cache_bytes) {
+  std::lock_guard<std::mutex> lock(mu_);
+  max_cache_bytes_ = max_cache_bytes;
+  evict_if_needed_locked();
+}
+
+size_t TextRenderer::current_bytes() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return current_bytes_;
+}
+
+size_t TextRenderer::entry_count() {
+  std::lock_guard<std::mutex> lock(mu_);
+  return cache_.size();
+}
+
+void TextRenderer::evict_if_needed_locked() {
+  while (current_bytes_ > max_cache_bytes_ && !lru_.empty()) {
+    // Keep the single newest frame if budget > 0 so a frame slightly above
+    // budget (e.g. >4K canvas) still serves consecutive identical frames.
+    if (max_cache_bytes_ > 0 && lru_.size() == 1) {
+      break;
+    }
+    auto last = std::prev(lru_.end());
+    current_bytes_ -= last->bytes;
+    cache_.erase(last->key);
+    lru_.pop_back();
+  }
 }
 
 std::shared_ptr<const BgraFrame> TextRenderer::render(const ClipTextData& text,
@@ -98,16 +130,26 @@ std::shared_ptr<const BgraFrame> TextRenderer::render(const ClipTextData& text,
     std::lock_guard<std::mutex> lock(mu_);
     auto it = cache_.find(key);
     if (it != cache_.end()) {
-      return it->second;
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return it->second->frame;
     }
   }
   auto frame = rasterize_impl(text, canvas_width, canvas_height, local_us);
   if (frame) {
+    const size_t bytes = frame->byte_size();
     std::lock_guard<std::mutex> lock(mu_);
-    if (cache_.size() > 64) {
-      cache_.clear();
+    if (max_cache_bytes_ > 0) {
+      auto existing = cache_.find(key);
+      if (existing != cache_.end()) {
+        current_bytes_ -= existing->second->bytes;
+        lru_.erase(existing->second);
+        cache_.erase(existing);
+      }
+      lru_.push_front(CacheEntry{key, frame, bytes});
+      cache_[key] = lru_.begin();
+      current_bytes_ += bytes;
+      evict_if_needed_locked();
     }
-    cache_[key] = frame;
   }
   return frame;
 }

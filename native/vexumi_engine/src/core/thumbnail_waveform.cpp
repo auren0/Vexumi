@@ -35,7 +35,8 @@ extern "C" VEXUMI_API bool vex_extract_thumbnail_png(const char* file_path,
   }
 
   const bool is_image = (info.media_type == VEX_MEDIA_IMAGE);
-  vexumi::VideoSourceDecoder dec(file_path, is_image, false);
+  vexumi::VideoSourceDecoder dec(file_path, is_image, false,
+                                 /*max_sw_threads=*/2);
   if (!dec.is_open()) return false;
 
   int64_t target_us = is_image ? 0 : std::max<int64_t>(0, timestamp_us);
@@ -43,7 +44,7 @@ extern "C" VEXUMI_API bool vex_extract_thumbnail_png(const char* file_path,
     target_us = info.duration_us / 2;
   }
 
-  auto bgra = dec.decode_frame_at(target_us, nullptr);
+  auto bgra = dec.decode_frame_at(target_us, nullptr, max_width, max_height);
   if (!bgra || bgra->width <= 0 || bgra->height <= 0) return false;
 
   const double scale = std::min(

@@ -268,10 +268,12 @@ enum AVPixelFormat get_d3d11_format(AVCodecContext* /*ctx*/,
 
 VideoSourceDecoder::VideoSourceDecoder(std::string path,
                                        bool is_image,
-                                       bool enable_hw_accel)
+                                       bool enable_hw_accel,
+                                       int32_t max_sw_threads)
     : path_(std::move(path)),
       is_image_(is_image),
-      enable_hw_accel_(enable_hw_accel) {
+      enable_hw_accel_(enable_hw_accel),
+      max_sw_threads_(max_sw_threads) {
   if (enable_hw_accel_ && !is_image_) {
     if (!open_internal(true)) {
       close_internal();
@@ -400,7 +402,8 @@ bool VideoSourceDecoder::open_internal(bool try_hw) {
   codec_ctx_ = avcodec_alloc_context3(dec);
   if (!codec_ctx_) return false;
   if (avcodec_parameters_to_context(codec_ctx_, vs->codecpar) < 0) return false;
-  codec_ctx_->thread_count = is_image_ ? 1 : 0;
+  codec_ctx_->thread_count =
+      (is_image_ || try_hw) ? 1 : (max_sw_threads_ > 0 ? max_sw_threads_ : 0);
 
 #if defined(_WIN32)
   if (try_hw) {

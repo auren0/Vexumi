@@ -269,6 +269,35 @@ void release_gpu_surface_ctx(void* ctx) {
 
 GpuCompositorD3D11::~GpuCompositorD3D11() { shutdown(); }
 
+void GpuCompositorD3D11::trim_transient_resources() {
+  std::lock_guard<std::mutex> render_lock(render_mu_);
+  if (!device_ || !ctx_) return;
+
+  for (auto& slot : upload_pool_) {
+    slot.srv.Reset();
+    slot.tex.Reset();
+    slot.cached_frame.reset();
+    slot.cached_pixels = nullptr;
+    slot.w = 0;
+    slot.h = 0;
+    slot.last_use = 0;
+  }
+  blur_out_srv_.Reset();
+  blur_out_rtv_.Reset();
+  blur_out_tex_.Reset();
+  blur_tmp_srv_.Reset();
+  blur_tmp_rtv_.Reset();
+  blur_tmp_tex_.Reset();
+  blur_w_ = 0;
+  blur_h_ = 0;
+
+  ctx_->Flush();
+  ComPtr<IDXGIDevice3> dxgi_dev3;
+  if (SUCCEEDED(device_.As(&dxgi_dev3)) && dxgi_dev3) {
+    dxgi_dev3->Trim();
+  }
+}
+
 void GpuCompositorD3D11::release_project_resources() {
   std::lock_guard<std::mutex> render_lock(render_mu_);
   if (!device_ || !ctx_) return;
@@ -901,23 +930,48 @@ bool GpuCompositorD3D11::resize(int32_t width, int32_t height) {
   std::lock_guard<std::mutex> render_lock(render_mu_);
   width = std::max(16, width);
   height = std::max(16, height);
+  int32_t prev_w = 0;
+  int32_t prev_h = 0;
   {
     std::lock_guard<std::mutex> state_lock(state_mu_);
     if (width == width_ && height == height_ && ready_) return true;
+    prev_w = width_;
+    prev_h = height_;
   }
   if (!device_) return false;
   RenderTargetSlot new_targets[kTargetCount];
   if (!allocate_targets(width, height, new_targets)) return false;
 
-  std::lock_guard<std::mutex> state_lock(state_mu_);
-  for (int i = 0; i < kTargetCount; ++i) {
-    targets_[i] = std::move(new_targets[i]);
+  {
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    for (int i = 0; i < kTargetCount; ++i) {
+      targets_[i] = std::move(new_targets[i]);
+    }
+    width_ = width;
+    height_ = height;
+    front_index_ = 0;
+    last_acquired_index_ = -1;
+    has_valid_frame_ = false;
   }
-  width_ = width;
-  height_ = height;
-  front_index_ = 0;
-  last_acquired_index_ = -1;
-  has_valid_frame_ = false;
+
+  if (width < prev_w || height < prev_h) {
+    for (auto& slot : upload_pool_) {
+      if (slot.w > width || slot.h > height) {
+        slot.srv.Reset();
+        slot.tex.Reset();
+        slot.cached_frame.reset();
+        slot.cached_pixels = nullptr;
+        slot.w = 0;
+        slot.h = 0;
+        slot.last_use = 0;
+      }
+    }
+    ctx_->Flush();
+    ComPtr<IDXGIDevice3> dxgi_dev3;
+    if (SUCCEEDED(device_.As(&dxgi_dev3)) && dxgi_dev3) {
+      dxgi_dev3->Trim();
+    }
+  }
   return true;
 }
 

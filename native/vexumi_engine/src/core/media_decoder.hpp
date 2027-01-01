@@ -37,7 +37,10 @@ struct VideoDecodeOptions {
 
 class VideoSourceDecoder {
  public:
-  VideoSourceDecoder(std::string path, bool is_image, bool enable_hw_accel);
+  VideoSourceDecoder(std::string path,
+                     bool is_image,
+                     bool enable_hw_accel,
+                     int32_t max_sw_threads = 0);
   ~VideoSourceDecoder();
 
   VideoSourceDecoder(const VideoSourceDecoder&) = delete;
@@ -76,6 +79,7 @@ class VideoSourceDecoder {
   std::string path_;
   bool is_image_ = false;
   bool enable_hw_accel_ = true;
+  int32_t max_sw_threads_ = 0;
   bool opened_ = false;
   std::mutex mu_;
 

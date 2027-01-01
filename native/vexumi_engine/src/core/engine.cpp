@@ -25,6 +25,7 @@
 #include "timeline_model.hpp"
 
 #if defined(_WIN32)
+#include <malloc.h>
 #include <windows.h>
 
 #include "platform/windows/audio_sink_wasapi.hpp"
@@ -816,13 +817,19 @@ extern "C" VEXUMI_API void vex_engine_set_preview_size(VexEngine* engine,
   if (!engine) return;
   const int32_t clamped_w = std::clamp(width, 64, 3840);
   const int32_t clamped_h = std::clamp(height, 64, 2160);
-  if (engine->req_preview_w.load() == clamped_w &&
-      engine->req_preview_h.load() == clamped_h) {
+  const int32_t prev_w = engine->req_preview_w.load();
+  const int32_t prev_h = engine->req_preview_h.load();
+  if (prev_w == clamped_w && prev_h == clamped_h) {
     return;
   }
   engine->req_preview_w.store(clamped_w);
   engine->req_preview_h.store(clamped_h);
   engine->size_generation.fetch_add(1);
+  if (clamped_w < prev_w || clamped_h < prev_h) {
+    // Drop cached larger-resolution frames immediately when stepping down
+    // preview quality (e.g. 4K Full -> 1/2) so RAM drops right away.
+    engine->frame_cache.clear();
+  }
   if (engine->is_playing.load()) {
     int64_t next_frame = 0;
     {
@@ -905,6 +912,41 @@ extern "C" VEXUMI_API void vex_engine_release_project_resources(
   if (engine->gpu_active.load()) {
     engine->gpu_compositor.release_project_resources();
   }
+  _heapmin();
+#endif
+}
+
+extern "C" VEXUMI_API void vex_engine_trim_for_export(VexEngine* engine) {
+  if (!engine) return;
+  engine->is_playing.store(false);
+  engine->prefetch_queue.stop_session();
+#if defined(_WIN32)
+  engine->audio_sink.stop();
+#endif
+  {
+    std::lock_guard<std::mutex> lock(engine->clock_mu);
+    engine->playback_grid.stop();
+  }
+  engine->dirty_frame.store(false);
+  engine->seek_generation.fetch_add(1);
+  engine->notify_render();
+
+  {
+    std::unique_lock<std::mutex> lock(engine->worker_mu);
+    engine->worker_cv.wait_for(lock, std::chrono::seconds(2), [engine]() {
+      return engine->active_workers == 0;
+    });
+  }
+
+  engine->frame_cache.clear();
+  engine->decoder_pool.clear();
+  engine->text_renderer.clear_cache();
+  engine->hw_decode_active.store(false);
+#if defined(_WIN32)
+  if (engine->gpu_active.load()) {
+    engine->gpu_compositor.trim_transient_resources();
+  }
+  _heapmin();
 #endif
 }
 

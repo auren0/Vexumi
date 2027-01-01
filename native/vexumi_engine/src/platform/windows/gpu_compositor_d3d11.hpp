@@ -30,6 +30,7 @@ class GpuCompositorD3D11 {
   bool init(IDXGIAdapter* adapter, int32_t width, int32_t height);
   bool init_offscreen_export(int32_t width, int32_t height);
   bool resize(int32_t width, int32_t height);
+  void trim_transient_resources();
   void release_project_resources();
   void shutdown();
 

@@ -39,6 +39,16 @@ class FrameCache {
     evict_if_needed();
   }
 
+  size_t current_bytes() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return current_bytes_;
+  }
+
+  size_t entry_count() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return lru_.size();
+  }
+
   std::shared_ptr<const BgraFrame> find_nearest(const std::string& path,
                                                 int64_t target_us,
                                                 int64_t max_delta_us,

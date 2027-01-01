@@ -109,7 +109,7 @@ class EngineController {
   EngineController({
     int initialWidth = 1280,
     int initialHeight = 720,
-    int cacheBudgetMb = 256,
+    int cacheBudgetMb = 128,
   }) : _bindings = VexumiFfiBindings.tryOpen() {
     if (_bindings != null) {
       _handle = _bindings.engineCreate(initialWidth, initialHeight, cacheBudgetMb);
